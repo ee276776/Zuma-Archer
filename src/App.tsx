@@ -1,0 +1,1871 @@
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  FAIL_S,
+  HEAD_COLORS,
+  HEAD_START_S,
+  RETREAT_GAP,
+  MILESTONES,
+  MILESTONE_STARS,
+  PATH_LENGTH,
+  PATH_POINTS,
+  SECTION_COLORS,
+  TALENTS,
+  TALENT_COST,
+  WORLD_H,
+  WORLD_W,
+  buildChapterLayout,
+  chapterInfo,
+  computeStats,
+  decodeSave,
+  encodeSave,
+  loadSave,
+  persistSave,
+  pointAt,
+  runRng,
+  type SaveData,
+  type TeamStats,
+} from "./game";
+import { gameAudio } from "./audio";
+
+/** Standalone (GitHub Pages) replacement for the Muse shell's top scrim:
+ *  just reserves the device safe-area inset at the top of each screen. */
+function SafeAreaTopScrim() {
+  return (
+    <div
+      aria-hidden="true"
+      className="shrink-0"
+      style={{ height: "env(safe-area-inset-top, 0px)" }}
+    />
+  );
+}
+
+type Screen = "home" | "battle" | "talent" | "save";
+type Phase = "idle" | "playing" | "paused" | "finished";
+
+// Body size from the reference video: diameter ~123px of a 1080px-wide
+// screen (fixed for every section), i.e. ~48 units in this 420-wide
+// world. Ball centres sit 22 apart, matching the video's scale pattern.
+const BALL_R = 24;
+const SPACING = 22;
+const ARCHER_Y = 672;
+/** How fast the front part slides back after a middle section dies,
+ *  relative to where it would have been: net backward motion on screen
+ *  is this minus the snake's forward speed, for ~0.35s per retreat. */
+const RETREAT_SPEED = 260;
+
+// The snake starts as ONE continuous chain of sections, head to tail,
+// last section included. Each section owns the arc position `s` of its
+// front ball; neighbours sit exactly one ball-spacing apart. The +-
+// balls have NO hp of their own: each one is mounted on a carrier
+// section's body (arrows pass straight through it and hit the snake),
+// and it only drops when that carrier section is destroyed. A destroyed
+// section's body simply bursts (it never drops). When a middle section
+// dies, the part ahead of the break slides back toward the part behind
+// but stops with a gap (RETREAT_GAP, about one body diameter of clear
+// road like the inter-snake gap in the video) instead of reconnecting
+// into one chain; from then on both parts advance at the same speed
+// and keep that gap, like separate snakes.
+interface SectionEl {
+  kind: "section";
+  id: number; colorIdx: number; hp: number; hpMax: number; balls: number;
+  s: number; flash: number; dead: boolean;
+  /** Distance this section still has to slide back after a break. */
+  retreatLeft: number;
+}
+interface GateEl {
+  id: number;
+  /** The section carrying this ball on its body; the ball drops only
+   *  when that section dies. The ball itself has no hp. */
+  carrierId: number;
+  /** Which ball of the carrier it rides on, counted from the front. */
+  ballOffset: number;
+  value: number; dead: boolean;
+}
+interface Snake {
+  id: number; speed: number; headColor: number;
+  elements: SectionEl[];
+  gates: GateEl[];
+}
+/** A detached +- gate orb dropping down: catch green, dodge red.
+ *  This is the only thing that ever drops; snake body balls never do. */
+interface FallingGate {
+  x: number; y: number; vy: number; value: number; life: number;
+}
+interface Arrow { x: number; y: number; pierceLeft: number; hit: Set<string>; dead: boolean }
+interface Particle {
+  x: number; y: number; vx: number; vy: number; life: number; maxLife: number;
+  color: string; r: number;
+}
+interface Floater {
+  x: number; y: number; text: string; color: string; life: number; maxLife: number; size: number;
+}
+interface Engine {
+  phase: Phase; chapter: number; stats: TeamStats; snakes: Snake[]; arrows: Arrow[];
+  particles: Particle[]; floaters: Floater[];
+  fallingGates: FallingGate[];
+  heroX: number; heroTargetX: number;
+  bonus: number; plaquePulse: number; time: number; fireTimer: number;
+  totalHp: number; dealtHp: number; sectionsKilled: number; sectionsTotal: number;
+  gatesTaken: number; hudTimer: number;
+}
+interface Hud { progress: number; bonus: number; attack: number; sectionsKilled: number; sectionsTotal: number }
+interface RunResult {
+  win: boolean; chapter: number; stars: number; base: number; firstClear: number;
+  milestone: number; isFirstClear: boolean;
+  progress: number; sectionsKilled: number; sectionsTotal: number;
+}
+
+function makeEngine(): Engine {
+  return {
+    phase: "idle", chapter: 1, stats: computeStats(0, 0), snakes: [], arrows: [],
+    particles: [], floaters: [], fallingGates: [],
+    heroX: WORLD_W / 2, heroTargetX: WORLD_W / 2,
+    bonus: 0, plaquePulse: 0, time: 0, fireTimer: 0, totalHp: 1, dealtHp: 0,
+    sectionsKilled: 0, sectionsTotal: 0, gatesTaken: 0, hudTimer: 0,
+  };
+}
+
+function aliveElements(snake: Snake): SectionEl[] {
+  return snake.elements.filter((el) => !el.dead);
+}
+
+/** Clear arc distance between a section's rear and the next section's
+ *  front: 0 when connected, RETREAT_GAP between separated parts. */
+function gapBetween(front: SectionEl, behind: SectionEl): number {
+  return front.s - front.balls * SPACING - behind.s;
+}
+
+/**
+ * A middle section just died. The connected part ahead of the break
+ * slides back toward the part behind, stopping with RETREAT_GAP of
+ * clear road between them instead of reconnecting. Sections further
+ * ahead, already separated by an earlier break, keep advancing, so
+ * their gap grows — as between the separate snakes in the video.
+ */
+function retreatFrontPart(snake: Snake, dead: SectionEl) {
+  const deadIdx = snake.elements.indexOf(dead);
+  // Rear neighbour: first alive section behind the dead one.
+  const behind = snake.elements.slice(deadIdx + 1).find((el) => !el.dead);
+  if (!behind) return; // tail-most section: nothing behind to retreat to
+  // Front part: alive sections ahead of the dead one, up to the previous
+  // break (a gap already at least RETREAT_GAP wide).
+  const frontPart: SectionEl[] = [];
+  let cursor: SectionEl | undefined = dead;
+  for (let i = deadIdx - 1; i >= 0; i -= 1) {
+    const el = snake.elements[i];
+    if (!el || el.dead || !cursor) continue;
+    if (gapBetween(el, cursor) >= RETREAT_GAP - 1) break;
+    frontPart.push(el);
+    cursor = el;
+  }
+  const nearest = frontPart[0];
+  if (!nearest) return; // front-most section died: the next part leads
+  const opening = gapBetween(nearest, behind);
+  const retreat = opening - RETREAT_GAP;
+  if (retreat <= 0) return;
+  for (const el of frontPart) el.retreatLeft += retreat;
+}
+
+function frontS(snake: Snake): number {
+  const front = snake.elements.find((el) => !el.dead);
+  return front ? front.s : -Infinity;
+}
+
+function memberPositions(members: number, heroX: number): Array<{ x: number; hero: boolean }> {
+  return Array.from({ length: members }, (_, i) => {
+    const offset = i === 0 ? 0 : Math.ceil(i / 2) * 46 * (i % 2 === 1 ? -1 : 1);
+    return { x: Math.min(WORLD_W - 24, Math.max(24, heroX + offset)), hero: i === 0 };
+  });
+}
+
+export function App() {
+  const [save, setSave] = useState<SaveData>(() => loadSave());
+  const [screen, setScreen] = useState<Screen>("home");
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [speed, setSpeed] = useState<1 | 2>(1);
+  const [result, setResult] = useState<RunResult | null>(null);
+  const [hud, setHud] = useState<Hud>({ progress: 0, bonus: 0, attack: 1, sectionsKilled: 0, sectionsTotal: 0 });
+  const [notice, setNotice] = useState("");
+  const [saveOk, setSaveOk] = useState(true);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [exportCode, setExportCode] = useState("");
+  const [importText, setImportText] = useState("");
+  const [importError, setImportError] = useState("");
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<Engine | null>(null);
+  if (!engineRef.current) engineRef.current = makeEngine();
+  const saveRef = useRef(save);
+  const phaseRef = useRef<Phase>("idle");
+  const screenRef = useRef<Screen>("home");
+  const speedRef = useRef<1 | 2>(1);
+  const viewRef = useRef({ scale: 1, ox: 0, oy: 0 });
+  const keysRef = useRef<Set<string>>(new Set());
+  const nextTalentRef = useRef<HTMLDivElement | null>(null);
+
+  const stats = computeStats(save.talent, save.endless);
+  const chapter = save.selectedChapter;
+  const info = chapterInfo(chapter);
+
+  function engine(): Engine {
+    if (!engineRef.current) engineRef.current = makeEngine();
+    return engineRef.current;
+  }
+  function commitSave(next: SaveData) {
+    const stamped = { ...next, updatedAt: Date.now() };
+    saveRef.current = stamped;
+    setSave(stamped);
+    setSaveOk(persistSave(stamped));
+  }
+  function changePhase(next: Phase) {
+    phaseRef.current = next;
+    engine().phase = next;
+    setPhase(next);
+  }
+  function goScreen(next: Screen) {
+    screenRef.current = next;
+    setScreen(next);
+    setNotice("");
+  }
+  function syncHud() {
+    const e = engine();
+    setHud({
+      progress: Math.min(1, e.dealtHp / Math.max(1, e.totalHp)),
+      bonus: e.bonus,
+      attack: Math.max(1, e.stats.attack + e.bonus),
+      sectionsKilled: e.sectionsKilled,
+      sectionsTotal: e.sectionsTotal,
+    });
+  }
+  function vibrate(pattern: number | number[]) {
+    try { navigator.vibrate?.(pattern); } catch { /* ignore */ }
+  }
+  function toggleSound() {
+    const next = !saveRef.current.sound;
+    commitSave({ ...saveRef.current, sound: next });
+    gameAudio.setEnabled(next, saveRef.current.music);
+    gameAudio.unlock();
+    if (next) gameAudio.click();
+  }
+  function toggleMusic() {
+    const next = !saveRef.current.music;
+    commitSave({ ...saveRef.current, music: next });
+    gameAudio.setEnabled(saveRef.current.sound, next);
+    gameAudio.unlock();
+  }
+
+  function startChapter(ch: number) {
+    const e = engine();
+    const ci = chapterInfo(ch);
+    // Every attempt re-rolls the layout: HP thickness per section and the
+    // +- ball carriers/values are random each run, with the totals held
+    // near the chapter target so the same chapter stays a similar fight.
+    // HP climbs toward the tail in step with the attack expected from
+    // dropped + balls, so the back of the snake no longer melts.
+    const rng = runRng();
+    const layout = buildChapterLayout(ch, rng);
+    // One snake, one chain at the start: every section (including the
+    // last few at the tail) is generated back-to-back at exact ball
+    // spacing, no gaps. +- balls are mounted on a section's body; they
+    // take no space in the chain and have no hp. Gaps only appear when
+    // a middle section dies and the front part retreats to a keeping
+    // distance instead of reconnecting.
+    const elements: SectionEl[] = [];
+    const gates: GateEl[] = [];
+    let nextId = 1;
+    let cursor = HEAD_START_S;
+    let colorIdx = Math.floor(rng() * 3);
+    for (let i = 0; i < ci.totalSections; i += 1) {
+      const balls = 6 + Math.floor(rng() * 3);
+      const hp = layout.hp[i] ?? ci.baseHp;
+      elements.push({
+        kind: "section", id: nextId++, colorIdx, hp, hpMax: hp, balls,
+        s: cursor, flash: 0, dead: false, retreatLeft: 0,
+      });
+      cursor -= balls * SPACING;
+      colorIdx = (colorIdx + 1 + Math.floor(rng() * 2)) % 3;
+    }
+    // Mount each +- ball on its carrier section (never the tail-most:
+    // killing that one ends the chapter, so its ball could never be
+    // caught). It rides near a random end of the body, clear of the hp
+    // number in the middle.
+    for (const gate of layout.gates) {
+      const carrier = elements[gate.carrierIndex];
+      if (!carrier) continue;
+      gates.push({
+        id: nextId++, carrierId: carrier.id,
+        ballOffset: rng() < 0.5 ? 1 : carrier.balls - 2,
+        value: gate.value, dead: false,
+      });
+    }
+    const totalHp = layout.totalHp;
+    const sectionsTotal = ci.totalSections;
+    const snakes: Snake[] = [{
+      id: 0, speed: ci.speed, headColor: 0, elements, gates,
+    }];
+    e.chapter = ch;
+    e.stats = computeStats(saveRef.current.talent, saveRef.current.endless);
+    e.snakes = snakes;
+    e.arrows = []; e.particles = []; e.floaters = [];
+    e.fallingGates = [];
+    e.heroX = WORLD_W / 2; e.heroTargetX = WORLD_W / 2;
+    e.bonus = 0; e.plaquePulse = 0; e.time = 0; e.fireTimer = 0.25;
+    e.totalHp = totalHp; e.dealtHp = 0;
+    e.sectionsKilled = 0; e.sectionsTotal = sectionsTotal; e.gatesTaken = 0;
+    setResult(null);
+    const current = saveRef.current;
+    commitSave({ ...current, selectedChapter: ch, stats: { ...current.stats, plays: current.stats.plays + 1 } });
+    goScreen("battle");
+    changePhase("playing");
+    syncHud();
+    gameAudio.unlock();
+    gameAudio.battleStart();
+  }
+
+  function finishRun(win: boolean) {
+    const e = engine();
+    if (e.phase === "finished") return;
+    changePhase("finished");
+    const ci = chapterInfo(e.chapter);
+    const current = saveRef.current;
+    const progress = Math.min(1, e.dealtHp / Math.max(1, e.totalHp));
+    // Stars (talent points) are paid only the first time a chapter is
+    // cleared: replaying a cleared chapter and failing both pay nothing,
+    // so stars cannot be farmed. highestUnlocked is the next uncleared
+    // chapter, so clearing it (or beyond) is a first clear.
+    const isFirstClear = win && e.chapter >= current.highestUnlocked;
+    const firstClear = isFirstClear ? ci.firstClearBonus : 0;
+    const milestone = isFirstClear && MILESTONES.includes(e.chapter) ? MILESTONE_STARS : 0;
+    const base = isFirstClear ? ci.winStars : 0;
+    const stars = base + firstClear + milestone;
+    commitSave({
+      ...current,
+      stars: current.stars + stars,
+      highestUnlocked: win ? Math.max(current.highestUnlocked, e.chapter + 1) : current.highestUnlocked,
+      stats: {
+        ...current.stats,
+        wins: current.stats.wins + (win ? 1 : 0),
+        fails: current.stats.fails + (win ? 0 : 1),
+        kills: current.stats.kills + e.sectionsKilled,
+      },
+    });
+    setResult({
+      win, chapter: e.chapter, stars, base, firstClear, milestone, isFirstClear, progress,
+      sectionsKilled: e.sectionsKilled, sectionsTotal: e.sectionsTotal,
+    });
+    syncHud();
+    if (win) {
+      gameAudio.win();
+      vibrate([40, 60, 40]);
+    } else {
+      gameAudio.lose();
+      vibrate(160);
+    }
+  }
+
+  function leaveBattle() {
+    changePhase("idle");
+    setResult(null);
+    goScreen("home");
+  }
+
+  function burst(x: number, y: number, color: string, count: number, power = 120) {
+    const e = engine();
+    for (let i = 0; i < count; i += 1) {
+      const a = Math.random() * Math.PI * 2;
+      const v = 30 + Math.random() * power;
+      e.particles.push({
+        x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40,
+        life: 0, maxLife: 0.35 + Math.random() * 0.4, color, r: 2 + Math.random() * 4,
+      });
+    }
+  }
+  function floater(x: number, y: number, text: string, color: string, size = 17) {
+    engine().floaters.push({
+      x: x + (Math.random() - 0.5) * 14, y, text, color, life: 0, maxLife: 0.75, size,
+    });
+  }
+
+  // Arrows only ever hit snake sections: the +- balls mounted on the
+  // body have no hp and cannot be shot.
+  type Target = { snake: Snake; section: SectionEl; x: number; y: number };
+
+  /** A destroyed section bursts where it stands: the body balls shatter
+   *  into particles and never drop. Only +- gate orbs drop. */
+  function burstSection(section: SectionEl) {
+    const color = SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
+    for (let i = 0; i < section.balls; i += 1) {
+      const s = section.s - i * SPACING;
+      if (s < 0 || s > PATH_LENGTH) continue;
+      const pos = pointAt(s);
+      burst(pos.x, pos.y, color?.body ?? "#fff", 3, 90);
+    }
+  }
+
+  /** The carrier section died, so its mounted ball drops from where it
+   *  rode on the body: catch green, dodge red. */
+  function dropGate(gate: GateEl, s: number) {
+    const e = engine();
+    const pos = pointAt(Math.max(0, Math.min(PATH_LENGTH, s)));
+    e.fallingGates.push({ x: pos.x, y: pos.y, vy: 30, value: gate.value, life: 0 });
+    floater(
+      pos.x, pos.y - 24,
+      gate.value > 0 ? `+${gate.value} 掉下來了，接住！` : `${gate.value} 掉下來了，快躲開！`,
+      gate.value > 0 ? "#7CFC00" : "#ff6b6b", 16,
+    );
+    gameAudio.gateDrop(gate.value > 0);
+  }
+
+  function applyDamage(target: Target, damage: number) {
+    const e = engine();
+    gameAudio.hit();
+    const { section } = target;
+    const dealt = Math.min(section.hp, damage);
+    section.hp -= damage;
+    section.flash = 1;
+    e.dealtHp += dealt;
+    floater(target.x, target.y - 14, String(damage), "#b6ff5e", 16);
+    const color = SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
+    burst(target.x, target.y, color?.body ?? "#fff", 3, 70);
+    if (section.hp <= 0 && !section.dead) {
+      section.dead = true;
+      e.sectionsKilled += 1;
+      burstSection(section);
+      burst(target.x, target.y, color?.body ?? "#fff", 10, 120);
+      gameAudio.burst();
+      // The +- ball mounted on this section loses its ride and drops.
+      // That is the only way a ball ever comes off the snake.
+      for (const gate of target.snake.gates) {
+        if (!gate.dead && gate.carrierId === section.id) {
+          gate.dead = true;
+          dropGate(gate, section.s - gate.ballOffset * SPACING);
+        }
+      }
+      // The part ahead of the break slides back, but stops with a gap
+      // instead of reconnecting to the part behind.
+      retreatFrontPart(target.snake, section);
+      const allDead = e.snakes.every((sn) =>
+        sn.elements.every((el) => el.dead));
+      if (allDead) finishRun(true);
+    }
+  }
+
+  /** Particles, floaters and dropping +- gate orbs. Runs while playing
+   *  and behind the result banner so the last gate orb still falls. */
+  function updateVisual(dt: number, collect: boolean) {
+    const e = engine();
+    const keptGates: FallingGate[] = [];
+    for (const orb of e.fallingGates) {
+      orb.life += dt;
+      orb.vy += 780 * dt;
+      orb.y += orb.vy * dt;
+      // Green orbs drift a little toward the archer when close, so a
+      // well-aimed kill is not lost to a few pixels.
+      if (orb.value > 0 && orb.y > ARCHER_Y - 190) {
+        const dx = e.heroX - orb.x;
+        if (Math.abs(dx) < 96) orb.x += Math.sign(dx) * Math.min(Math.abs(dx), 170 * dt);
+      }
+      const caught =
+        collect && orb.y >= ARCHER_Y - 64 && Math.abs(orb.x - e.heroX) <= 58;
+      if (caught) {
+        e.gatesTaken += 1;
+        e.bonus = Math.max(-(e.stats.attack - 1), e.bonus + orb.value);
+        e.plaquePulse = 1;
+        floater(e.heroX, ARCHER_Y - 96,
+          orb.value > 0 ? `攻擊 +${orb.value}` : `攻擊 ${orb.value}`,
+          orb.value > 0 ? "#7CFC00" : "#ff6b6b", 24);
+        burst(orb.x, orb.y, orb.value > 0 ? "#4ade80" : "#ef4444", 18, 150);
+        gameAudio.gateCatch(orb.value > 0);
+        if (orb.value > 0) vibrate(25);
+        else vibrate([50, 40, 50]);
+        syncHud();
+        continue;
+      }
+      if (orb.y > WORLD_H - 16) {
+        if (collect) {
+          floater(orb.x, WORLD_H - 44,
+            orb.value > 0 ? `錯過 +${orb.value}` : `躲開 ${orb.value}`,
+            orb.value > 0 ? "#ffd23e" : "#b6ff5e", 15);
+        }
+        continue;
+      }
+      keptGates.push(orb);
+    }
+    e.fallingGates = keptGates;
+
+    for (const p of e.particles) {
+      p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
+    }
+    e.particles = e.particles.filter((p) => p.life < p.maxLife);
+    for (const f of e.floaters) { f.life += dt; f.y -= 46 * dt; }
+    e.floaters = e.floaters.filter((f) => f.life < f.maxLife);
+  }
+
+  function update(dt: number) {
+    const e = engine();
+    e.time += dt;
+    e.plaquePulse = Math.max(0, e.plaquePulse - dt * 2.4);
+    const keys = keysRef.current;
+    if (keys.has("left")) e.heroTargetX -= 460 * dt;
+    if (keys.has("right")) e.heroTargetX += 460 * dt;
+    e.heroTargetX = Math.min(WORLD_W - 30, Math.max(30, e.heroTargetX));
+    e.heroX += (e.heroTargetX - e.heroX) * Math.min(1, dt * 22);
+
+    for (const snake of e.snakes) {
+      const alive = aliveElements(snake);
+      for (const el of alive) {
+        el.s += snake.speed * dt;
+        // Slide back after a break: net motion is backward on screen
+        // until the gap to the part behind is down to RETREAT_GAP.
+        if (el.retreatLeft > 0) {
+          const step = Math.min(el.retreatLeft, RETREAT_SPEED * dt);
+          el.s -= step;
+          el.retreatLeft -= step;
+        }
+        el.flash = Math.max(0, el.flash - dt * 7);
+      }
+      // Never let a retreating part close past the gap it should keep
+      // (e.g. two breaks in quick succession), and never overlap the
+      // part behind.
+      for (let i = 0; i < alive.length - 1; i += 1) {
+        const front = alive[i];
+        const behind = alive[i + 1];
+        if (!front || !behind) continue;
+        const gap = gapBetween(front, behind);
+        if (gap < 0) {
+          front.s -= gap;
+          front.retreatLeft = 0;
+        } else if (gap <= RETREAT_GAP && gap > SPACING && front.retreatLeft > 0) {
+          // Reached the keeping gap: stop this part's retreat. Sections
+          // connected ahead of it stop too, so the part stays whole.
+          front.retreatLeft = 0;
+          for (let j = i - 1; j >= 0; j -= 1) {
+            const ahead = alive[j];
+            const next = alive[j + 1];
+            if (!ahead || !next || gapBetween(ahead, next) > SPACING) break;
+            ahead.retreatLeft = 0;
+          }
+        }
+      }
+    }
+    for (const snake of e.snakes) {
+      if (frontS(snake) >= FAIL_S) {
+        finishRun(false);
+        return;
+      }
+    }
+
+    e.fireTimer -= dt;
+    const interval = 1 / e.stats.fireRate;
+    while (e.fireTimer <= 0) {
+      e.fireTimer += interval;
+      gameAudio.shoot(e.stats.members * e.stats.arrowsPerMember);
+      for (const member of memberPositions(e.stats.members, e.heroX)) {
+        for (let i = 0; i < e.stats.arrowsPerMember; i += 1) {
+          const offset = (i - (e.stats.arrowsPerMember - 1) / 2) * 15;
+          e.arrows.push({
+            x: member.x + offset, y: ARCHER_Y - 34,
+            pierceLeft: e.stats.pierce, hit: new Set<string>(), dead: false,
+          });
+        }
+      }
+    }
+
+    const damage = Math.max(1, e.stats.attack + e.bonus);
+    for (const arrow of e.arrows) {
+      if (arrow.dead) continue;
+      const prevY = arrow.y;
+      arrow.y -= e.stats.arrowSpeed * dt;
+      if (arrow.y < -30) { arrow.dead = true; continue; }
+      let best: Target | null = null;
+      for (const snake of e.snakes) {
+        for (const el of snake.elements) {
+          if (el.dead) continue;
+          if (arrow.hit.has(`s${el.id}`)) continue;
+          for (let i = 0; i < el.balls; i += 1) {
+            const s = el.s - i * SPACING;
+            if (s < 0 || s > PATH_LENGTH) continue;
+            const pos = pointAt(s);
+            if (Math.abs(pos.x - arrow.x) > BALL_R + 3) continue;
+            if (pos.y < arrow.y - BALL_R || pos.y > prevY + BALL_R) continue;
+            if (!best || pos.y > best.y) {
+              best = { snake, section: el, x: pos.x, y: pos.y };
+            }
+          }
+        }
+      }
+      if (best) {
+        arrow.hit.add(`s${best.section.id}`);
+        applyDamage(best, damage);
+        if (e.phase !== "playing") return;
+        if (arrow.pierceLeft > 0) arrow.pierceLeft -= 1;
+        else arrow.dead = true;
+      }
+    }
+    e.arrows = e.arrows.filter((a) => !a.dead);
+
+    updateVisual(dt, true);
+
+    e.hudTimer -= dt;
+    if (e.hudTimer <= 0) { e.hudTimer = 0.15; syncHud(); }
+  }
+
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const dt = Math.min(0.033, (now - last) / 1000);
+      last = now;
+      if (screenRef.current !== "battle") return;
+      if (phaseRef.current === "playing") {
+        const steps = speedRef.current;
+        for (let i = 0; i < steps; i += 1) update(dt);
+      } else if (phaseRef.current === "finished") {
+        updateVisual(dt, false);
+      }
+      const canvas = canvasRef.current;
+      if (canvas) drawScene(canvas, engine(), viewRef.current, now);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // BGM + SFX: browsers need a user gesture before audio can start, so
+  // unlock on the first press anywhere; keep toggles and music intensity
+  // (menu vs battle) in sync with the save and the current screen.
+  useEffect(() => {
+    gameAudio.setEnabled(saveRef.current.sound, saveRef.current.music);
+    const unlock = () => gameAudio.unlock();
+    const onVisibility = () => gameAudio.setSuspended(document.hidden);
+    window.addEventListener("pointerdown", unlock);
+    window.addEventListener("keydown", unlock);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    gameAudio.setEnabled(save.sound, save.music);
+  }, [save.sound, save.music]);
+
+  useEffect(() => {
+    gameAudio.setMode(screen === "battle" && phase === "playing" ? "battle" : "menu");
+  }, [screen, phase]);
+
+  useEffect(() => {
+    const dirFor = (key: string) =>
+      key === "ArrowLeft" || key === "a" || key === "A" ? "left"
+      : key === "ArrowRight" || key === "d" || key === "D" ? "right" : null;
+    const down = (event: KeyboardEvent) => {
+      const dir = dirFor(event.key);
+      if (dir) { keysRef.current.add(dir); event.preventDefault(); }
+    };
+    const up = (event: KeyboardEvent) => {
+      const dir = dirFor(event.key);
+      if (dir) keysRef.current.delete(dir);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (screen === "talent") {
+      const t = window.setTimeout(() => {
+        nextTalentRef.current?.scrollIntoView({ block: "center", behavior: "auto" });
+      }, 60);
+      return () => window.clearTimeout(t);
+    }
+  }, [screen]);
+
+  function canvasPos(event: ReactPointerEvent<HTMLCanvasElement>): { x: number; y: number } {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const view = viewRef.current;
+    return {
+      x: (event.clientX - rect.left - view.ox) / view.scale,
+      y: (event.clientY - rect.top - view.oy) / view.scale,
+    };
+  }
+  function onPointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    if (phaseRef.current !== "playing") return;
+    engine().heroTargetX = Math.min(WORLD_W - 30, Math.max(30, canvasPos(event).x));
+  }
+  function onPointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (phaseRef.current !== "playing" || event.buttons === 0) return;
+    engine().heroTargetX = Math.min(WORLD_W - 30, Math.max(30, canvasPos(event).x));
+  }
+
+  function buyTalent() {
+    const current = saveRef.current;
+    if (current.stars < TALENT_COST) {
+      setNotice("星星不足：只有第一次過關章節才會發星星，重打和失敗都不發。");
+      gameAudio.error();
+      vibrate(60);
+      return;
+    }
+    if (current.talent < TALENTS.length) {
+      commitSave({ ...current, stars: current.stars - TALENT_COST, talent: current.talent + 1 });
+      const node = TALENTS[current.talent];
+      setNotice(`等級 ${current.talent + 1} 解鎖：${node?.name ?? ""}`);
+    } else {
+      commitSave({ ...current, stars: current.stars - TALENT_COST, endless: current.endless + 1 });
+      setNotice("莉亞的攻擊力 +2（無盡天賦）");
+    }
+    gameAudio.talentUp();
+    vibrate(30);
+    window.setTimeout(() => {
+      nextTalentRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 80);
+  }
+
+  async function copyExport() {
+    const code = encodeSave(saveRef.current);
+    setExportCode(code);
+    try {
+      await navigator.clipboard.writeText(code);
+      setNotice("存檔碼已複製，貼到記事本就能備份。");
+    } catch {
+      setNotice("複製失敗，請長按下方存檔碼手動複製。");
+    }
+  }
+  function importSave() {
+    const decoded = decodeSave(importText);
+    if (!decoded) {
+      setImportError("存檔碼讀不懂，請確認有完整貼上。");
+      return;
+    }
+    setImportError("");
+    commitSave(decoded);
+    setNotice("存檔已匯入，進度接續完成。");
+  }
+  function resetSave() {
+    commitSave({
+      version: 2, stars: 0, talent: 0, endless: 0, highestUnlocked: 1,
+      selectedChapter: 1, sound: saveRef.current.sound, music: saveRef.current.music,
+      stats: { wins: 0, fails: 0, kills: 0, plays: 0 }, updatedAt: Date.now(),
+    });
+    setConfirmReset(false);
+    setNotice("存檔已重置，從第 1 章重新開始。");
+  }
+
+  const nextNode = TALENTS[save.talent];
+  const chapterState =
+    chapter < save.highestUnlocked ? "已通關" : chapter === save.highestUnlocked ? "進行中" : "未解鎖";
+
+  // ------------------------------------------------------------------ battle
+  if (screen === "battle") {
+    return (
+      <div className="flex h-dvh flex-col bg-[#4c9a2a] text-white select-none">
+        <SafeAreaTopScrim />
+        <div className="relative flex-1 overflow-hidden">
+          <canvas
+            ref={canvasRef}
+            className="absolute inset-0 h-full w-full touch-none"
+            aria-label={`第${engine().chapter}章戰鬥畫面，拖動手指左右移動射手`}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+          />
+          {/* top progress + controls */}
+          <div className="absolute inset-x-0 top-0 flex items-center gap-2 px-3 pt-2">
+            <div className="h-3.5 flex-1 overflow-hidden rounded-full border border-black/25 bg-black/35">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-lime-300 to-yellow-300 transition-[width] duration-200"
+                style={{ width: `${Math.round(hud.progress * 100)}%` }}
+              />
+            </div>
+            <span className="rounded-full bg-black/40 px-2 py-0.5 text-xs font-bold">
+              {hud.sectionsKilled}/{hud.sectionsTotal} 段
+            </span>
+            <button
+              type="button"
+              aria-label={speed === 1 ? "切換二倍速" : "切換一倍速"}
+              className="rounded-full bg-black/45 px-2.5 py-1 text-xs font-black"
+              onClick={() => {
+                const next = speed === 1 ? 2 : 1;
+                setSpeed(next);
+                speedRef.current = next;
+              }}
+            >
+              {speed}x
+            </button>
+            <button
+              type="button"
+              aria-label={save.music ? "關閉背景音樂" : "開啟背景音樂"}
+              className="rounded-full bg-black/45 px-2.5 py-1 text-xs font-black"
+              onClick={toggleMusic}
+            >
+              {save.music ? "🎵" : "🔇"}
+            </button>
+            <button
+              type="button"
+              aria-label={phase === "playing" ? "暫停" : "繼續"}
+              className="rounded-full bg-black/45 px-2.5 py-1 text-xs font-black"
+              onClick={() => {
+                if (phase === "playing") changePhase("paused");
+                else if (phase === "paused") changePhase("playing");
+              }}
+            >
+              {phase === "playing" ? "⏸" : "▶"}
+            </button>
+          </div>
+          <div className="pointer-events-none absolute inset-x-0 top-9 text-center text-[11px] font-bold text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.6)]">
+            拖動移動莉亞 · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開
+          </div>
+          {/* back arrow, bottom-left like the reference */}
+          <button
+            type="button"
+            aria-label="返回主畫面"
+            className="absolute bottom-3 left-3 flex h-11 w-14 items-center justify-center rounded-xl bg-white/90 text-2xl font-black text-sky-700 shadow-lg active:scale-95"
+            onClick={() => {
+              if (phase === "playing") changePhase("paused");
+              else leaveBattle();
+            }}
+          >
+            ←
+          </button>
+          <div className="pointer-events-none absolute inset-x-0 bottom-4 text-center text-sm font-black tracking-widest [text-shadow:0_1px_3px_rgba(0,0,0,0.7)]">
+            第{engine().chapter}章
+          </div>
+
+          {phase === "paused" && (
+            <div className="absolute inset-0 flex items-center justify-center bg-black/55 px-6">
+              <div className="w-full max-w-xs rounded-3xl bg-[#14532d] p-5 text-center shadow-2xl">
+                <div className="text-2xl font-black">暫停中</div>
+                <p className="mt-1 text-sm text-lime-200">
+                  攻擊 {hud.attack}（門加成 {hud.bonus >= 0 ? `+${hud.bonus}` : hud.bonus}）
+                </p>
+                <button
+                  type="button"
+                  className="mt-4 w-full rounded-2xl bg-yellow-400 py-3 text-lg font-black text-amber-900 active:scale-[0.98]"
+                  onClick={() => changePhase("playing")}
+                >
+                  繼續戰鬥
+                </button>
+                <button
+                  type="button"
+                  className="mt-2 w-full rounded-2xl bg-white/15 py-3 font-bold active:scale-[0.98]"
+                  onClick={leaveBattle}
+                >
+                  離開本章（不結算）
+                </button>
+              </div>
+            </div>
+          )}
+
+          {phase === "finished" && result && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 px-6">
+              <div
+                className={`w-[120%] -rotate-2 py-3 text-center text-4xl font-black tracking-[0.3em] shadow-xl ${
+                  result.win
+                    ? "bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-500 text-amber-900"
+                    : "bg-gradient-to-r from-violet-700 via-violet-400 to-violet-700 text-white"
+                }`}
+              >
+                {result.win ? "勝利" : "失敗"}
+              </div>
+              <div className="mt-4 rounded-full bg-black/50 px-4 py-1 font-black">
+                第{result.chapter}章
+              </div>
+              <div className="mt-4 w-full max-w-xs rounded-3xl bg-[#173d2a]/95 p-4 text-center shadow-2xl">
+                <div className="text-xs font-bold tracking-widest text-lime-300">獎勵</div>
+                <div className="mt-1 text-3xl font-black text-yellow-300">⭐ x{result.stars}</div>
+                <div className="mt-2 space-y-0.5 text-sm text-lime-100">
+                  {result.isFirstClear ? (
+                    <>
+                      <div>首次通關 +{result.base}</div>
+                      {result.firstClear > 0 && <div>首通獎勵 +{result.firstClear}</div>}
+                      {result.milestone > 0 && <div>進度里程碑 +{result.milestone}</div>}
+                    </>
+                  ) : result.win ? (
+                    <div>這章已經通關過了，星星只有第一次過關才發</div>
+                  ) : (
+                    <div>
+                      推進 {Math.round(result.progress * 100)}% · 星星只有第一次過關才發
+                    </div>
+                  )}
+                  <div className="text-lime-300">
+                    消滅蛇段 {result.sectionsKilled}/{result.sectionsTotal}
+                  </div>
+                </div>
+                {result.win && (
+                  <button
+                    type="button"
+                    className="mt-4 w-full rounded-2xl bg-yellow-400 py-3 text-lg font-black text-amber-900 active:scale-[0.98]"
+                    onClick={() => startChapter(result.chapter + 1)}
+                  >
+                    下一章 →
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mt-2 w-full rounded-2xl bg-lime-500 py-3 font-black text-lime-950 active:scale-[0.98]"
+                  onClick={() => startChapter(result.chapter)}
+                >
+                  {result.win ? "再玩一次" : "再挑戰一次"}
+                </button>
+                <button
+                  type="button"
+                  className="mt-2 w-full rounded-2xl bg-white/15 py-3 font-bold active:scale-[0.98]"
+                  onClick={leaveBattle}
+                >
+                  返回
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ------------------------------------------------------------------ talent
+  if (screen === "talent") {
+    const reversed = [...TALENTS].reverse();
+    return (
+      <div className="flex h-dvh flex-col bg-gradient-to-b from-[#3d7ea6] to-[#2b5f83] text-white select-none">
+        <SafeAreaTopScrim />
+        <div className="flex items-center justify-between px-4 pt-3">
+          <span className="rounded-full bg-black/45 py-1 pr-3 pl-1.5 text-sm font-black">
+            ⭐ {save.stars}
+          </span>
+          <span className="text-xs font-bold text-sky-100">
+            攻擊 {stats.attack} · 箭 {stats.arrowsPerMember} · 小隊 {stats.members}
+            {stats.pierce > 0 ? ` · 貫穿 ${stats.pierce}` : ""}
+          </span>
+        </div>
+        <div className="mx-auto mt-2 rounded-full bg-[#cdeef7] px-10 py-1.5 text-lg font-black tracking-widest text-[#1d4e63] shadow">
+          祖瑪天賦
+        </div>
+        <div className="relative mt-3 flex-1 overflow-y-auto px-5 pb-4">
+          <div className="relative mx-auto max-w-sm">
+            <div className="absolute top-2 bottom-2 left-1/2 w-1.5 -translate-x-1/2 rounded bg-black/30" />
+            {reversed.map((node) => {
+              const owned = node.level <= save.talent;
+              const isNext = node.level === save.talent + 1;
+              return (
+                <div
+                  key={node.level}
+                  ref={isNext ? nextTalentRef : undefined}
+                  className="relative mb-2.5"
+                >
+                  <button
+                    type="button"
+                    aria-label={`等級${node.level} ${node.name}${owned ? "，已解鎖" : isNext ? "，點按升級" : "，未解鎖"}`}
+                    onClick={() => {
+                      if (isNext) buyTalent();
+                      else if (!owned) setNotice(`先解鎖等級 ${save.talent + 1}，天賦要逐級往上點。`);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-lg border-b-4 px-3 py-2.5 text-left shadow-md transition active:scale-[0.99] ${
+                      owned
+                        ? node.special
+                          ? "border-amber-700 bg-gradient-to-r from-amber-400 to-orange-400 text-amber-950"
+                          : "border-sky-700 bg-gradient-to-r from-sky-300 to-sky-400 text-sky-950"
+                        : node.special
+                          ? "border-black/40 bg-gradient-to-r from-[#8a6a3b] to-[#6e542c] text-amber-100/80"
+                          : "border-black/40 bg-gradient-to-r from-[#2e5a70] to-[#26505f] text-sky-100/70"
+                    } ${isNext ? "ring-4 ring-yellow-300" : ""}`}
+                  >
+                    <span
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 text-base ${
+                        owned ? "border-lime-200 bg-lime-500" : "border-lime-900/50 bg-lime-800"
+                      }`}
+                    >
+                      {node.kind === "squad" ? "🧑" : node.kind === "arrows" ? "🏹" : node.kind === "attack" ? "🌿" : "➹"}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[15px] font-black">
+                        等級:{node.level} {node.name}
+                      </span>
+                      {isNext && <span className="text-xs font-bold">下一級 · 點按升級</span>}
+                    </span>
+                    {!owned && <span aria-hidden className="text-sm">🔒</span>}
+                    {owned && <span aria-hidden className="font-black">✓</span>}
+                  </button>
+                </div>
+              );
+            })}
+            {save.talent >= TALENTS.length && (
+              <div
+                ref={nextTalentRef}
+                className="relative mb-2.5 rounded-lg border-b-4 border-amber-700 bg-gradient-to-r from-amber-400 to-orange-400 px-3 py-3 text-center font-black text-amber-950 shadow-md"
+              >
+                天賦全滿 · 無盡升級：莉亞的攻擊力 +2（已點 {save.endless} 次）
+              </div>
+            )}
+          </div>
+        </div>
+        {notice && (
+          <div className="px-5 pb-1 text-center text-sm font-bold text-yellow-200">{notice}</div>
+        )}
+        <div className="relative px-5 pt-1 pb-safe">
+          <button
+            type="button"
+            aria-label="返回主畫面"
+            className="absolute bottom-4 left-4 flex h-11 w-14 items-center justify-center rounded-xl bg-white/90 text-2xl font-black text-sky-700 shadow-lg active:scale-95"
+            onClick={() => goScreen("home")}
+          >
+            ←
+          </button>
+          <button
+            type="button"
+            aria-label={`升級，花費星星 ${TALENT_COST}`}
+            className={`mx-auto mb-3 block w-44 rounded-2xl border-b-4 py-2.5 text-center shadow-xl active:scale-[0.97] ${
+              save.stars >= TALENT_COST
+                ? "border-amber-600 bg-gradient-to-b from-yellow-300 to-amber-400 text-amber-900"
+                : "border-slate-600 bg-slate-400/70 text-slate-800"
+            }`}
+            onClick={buyTalent}
+          >
+            <span className="block text-lg leading-tight font-black">升級</span>
+            <span className="block text-sm leading-tight font-black">⭐ x{TALENT_COST}</span>
+          </button>
+          {nextNode && (
+            <div className="pb-2 text-center text-xs font-bold text-sky-100">
+              下一級：等級{nextNode.level} {nextNode.name}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // -------------------------------------------------------------------- save
+  if (screen === "save") {
+    return (
+      <div className="h-dvh overflow-y-auto bg-gradient-to-b from-[#3d7ea6] to-[#2b5f83] text-white select-none">
+        <SafeAreaTopScrim />
+        <div className="mx-auto max-w-md px-5 pt-4 pb-safe">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              aria-label="返回主畫面"
+              className="flex h-11 w-14 items-center justify-center rounded-xl bg-white/90 text-2xl font-black text-sky-700 shadow active:scale-95"
+              onClick={() => goScreen("home")}
+            >
+              ←
+            </button>
+            <h1 className="text-xl font-black tracking-widest">存檔與設定</h1>
+          </div>
+          <div className="mt-4 rounded-3xl bg-white/10 p-4 text-sm leading-6">
+            <div>⭐ 星星 {save.stars} · 天賦等級 {save.talent}{save.endless > 0 ? ` +無盡${save.endless}` : ""}</div>
+            <div>進度：第 {save.highestUnlocked} 章 · 通關 {save.stats.wins} · 失敗 {save.stats.fails} · 消滅蛇段 {save.stats.kills}</div>
+            <div>{saveOk ? "進度自動存在這支手機裡，遊玩不耗 token。" : "⚠ 本機存檔寫入失敗，請用存檔碼備份。"}</div>
+          </div>
+          <div className="mt-4 flex gap-2">
+            <button
+              type="button"
+              aria-label={save.music ? "關閉背景音樂" : "開啟背景音樂"}
+              className="flex-1 rounded-2xl bg-white/15 py-3 font-black active:scale-[0.98]"
+              onClick={toggleMusic}
+            >
+              背景音樂：{save.music ? "開 🎵" : "關 🔇"}
+            </button>
+            <button
+              type="button"
+              aria-label={save.sound ? "關閉音效" : "開啟音效"}
+              className="flex-1 rounded-2xl bg-white/15 py-3 font-black active:scale-[0.98]"
+              onClick={toggleSound}
+            >
+              音效：{save.sound ? "開 🔊" : "關 🔇"}
+            </button>
+          </div>
+          <button
+            type="button"
+            className="mt-2 w-full rounded-2xl bg-yellow-400 py-3 font-black text-amber-900 active:scale-[0.98]"
+            onClick={() => void copyExport()}
+          >
+            匯出存檔碼（複製）
+          </button>
+          {exportCode && (
+            <textarea
+              readOnly
+              aria-label="存檔碼"
+              className="mt-2 h-20 w-full rounded-xl bg-black/30 p-2 text-xs break-all"
+              value={exportCode}
+              onFocus={(e) => e.currentTarget.select()}
+            />
+          )}
+          <label className="mt-4 block text-sm font-bold" htmlFor="import-code">匯入存檔碼</label>
+          <textarea
+            id="import-code"
+            className="mt-1 h-20 w-full rounded-xl bg-black/30 p-2 text-xs"
+            placeholder="貼上存檔碼"
+            value={importText}
+            onChange={(e) => setImportText(e.target.value)}
+          />
+          {importError && <div className="mt-1 text-sm font-bold text-red-300">{importError}</div>}
+          <button
+            type="button"
+            className="mt-2 w-full rounded-2xl bg-lime-500 py-3 font-black text-lime-950 active:scale-[0.98]"
+            onClick={importSave}
+          >
+            匯入並接續進度
+          </button>
+          {notice && <div className="mt-3 text-center text-sm font-bold text-yellow-200">{notice}</div>}
+          {!confirmReset ? (
+            <button
+              type="button"
+              className="mt-6 w-full rounded-2xl bg-red-500/25 py-3 font-bold text-red-200 active:scale-[0.98]"
+              onClick={() => setConfirmReset(true)}
+            >
+              重置存檔
+            </button>
+          ) : (
+            <div className="mt-6 rounded-2xl bg-red-950/60 p-4 text-center">
+              <div className="font-black">真的要全部重來？星星、天賦、章節都會歸零。</div>
+              <div className="mt-3 flex gap-2">
+                <button type="button" className="flex-1 rounded-xl bg-white/15 py-2.5 font-bold" onClick={() => setConfirmReset(false)}>
+                  取消
+                </button>
+                <button type="button" className="flex-1 rounded-xl bg-red-500 py-2.5 font-black" onClick={resetSave}>
+                  確定重置
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // -------------------------------------------------------------------- home
+  return (
+    <div className="flex h-dvh flex-col overflow-y-auto bg-gradient-to-b from-[#4a90b8] via-[#3d7ea6] to-[#2b5f83] text-white select-none">
+      <SafeAreaTopScrim />
+      <div className="mx-auto flex w-full max-w-md flex-1 flex-col px-5 pt-3 pb-safe">
+        <div className="flex items-center justify-between">
+          <span className="rounded-full bg-black/45 py-1 pr-3 pl-1.5 text-sm font-black">⭐ {save.stars}</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label={save.music ? "關閉背景音樂" : "開啟背景音樂"}
+              className="rounded-full bg-black/35 px-2.5 py-1.5 text-sm font-black active:scale-95"
+              onClick={toggleMusic}
+            >
+              {save.music ? "🎵" : "🔇"}
+            </button>
+            <button
+              type="button"
+              aria-label={save.sound ? "關閉音效" : "開啟音效"}
+              className="rounded-full bg-black/35 px-2.5 py-1.5 text-sm font-black active:scale-95"
+              onClick={toggleSound}
+            >
+              {save.sound ? "🔊" : "🔇"}
+            </button>
+            <button
+              type="button"
+              aria-label="存檔與設定"
+              className="rounded-full bg-black/35 px-3 py-1.5 text-sm font-black active:scale-95"
+              onClick={() => goScreen("save")}
+            >
+              ⚙ 存檔
+            </button>
+          </div>
+        </div>
+
+        <h1 className="mt-3 text-center text-3xl font-black tracking-[0.2em] text-yellow-200 [text-shadow:0_2px_0_rgba(0,0,0,0.35)]">
+          祖瑪試煉
+        </h1>
+        <div className="mt-1 text-center text-xs font-bold text-sky-100">
+          天賦等級 {save.talent} · 攻擊 {stats.attack} · 箭 {stats.arrowsPerMember} · 小隊 {stats.members}
+          {stats.pierce > 0 ? ` · 貫穿之箭 ${stats.pierce}` : ""}
+        </div>
+
+        {/* chapter progress reward track */}
+        <div className="mt-4 rounded-2xl bg-black/20 px-3 pt-2.5 pb-2">
+          <div className="flex items-end justify-between">
+            {MILESTONES.slice(0, 6).map((m) => {
+              const claimed = save.highestUnlocked > m;
+              const current = save.highestUnlocked === m;
+              return (
+                <div key={m} className="flex flex-col items-center gap-0.5">
+                  <span
+                    className={`flex h-9 w-9 items-center justify-center rounded-lg border-2 text-base ${
+                      claimed
+                        ? "border-yellow-300 bg-yellow-400"
+                        : current
+                          ? "border-yellow-200 bg-sky-300"
+                          : "border-white/25 bg-white/10 opacity-60"
+                    }`}
+                  >
+                    {claimed ? "✓" : "⭐"}
+                  </span>
+                  <span className="text-[10px] font-black">{m}章</span>
+                </div>
+              );
+            })}
+          </div>
+          <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-black/40">
+            <div
+              className="h-full bg-gradient-to-r from-lime-300 to-yellow-300"
+              style={{ width: `${Math.min(100, ((save.highestUnlocked - 1) / 10) * 100)}%` }}
+            />
+          </div>
+          <div className="mt-1 text-center text-[11px] font-bold text-sky-100">
+            首通里程碑章節額外 +{MILESTONE_STARS} 星星
+          </div>
+        </div>
+
+        <div className="mt-5 text-center text-xl font-black tracking-widest">第{chapter}章</div>
+        <div className="mt-2 flex items-center justify-center gap-2">
+          <button
+            type="button"
+            aria-label="上一章"
+            disabled={chapter <= 1}
+            className="flex h-12 w-10 items-center justify-center rounded-xl bg-white/20 text-xl font-black disabled:opacity-30 active:scale-95"
+            onClick={() => commitSave({ ...saveRef.current, selectedChapter: Math.max(1, chapter - 1) })}
+          >
+            ◀
+          </button>
+          <div className="relative w-56 overflow-hidden rounded-2xl border-4 border-lime-200/80 bg-[#5da83c] shadow-xl">
+            <svg viewBox="0 0 420 760" className="block h-64 w-full" aria-hidden>
+              <polyline
+                points={PATH_POINTS.map(([x, y]) => `${x},${y}`).join(" ")}
+                fill="none" stroke="#d9c08a" strokeWidth="52" strokeLinejoin="round" strokeLinecap="round"
+              />
+              {Array.from({ length: 26 }, (_, i) => {
+                const pos = pointAt(60 + i * 21);
+                const colors = ["#f43f4e", "#2fb9e8", "#ffd23e"];
+                return (
+                  <circle key={i} cx={pos.x} cy={pos.y} r="17" fill={colors[Math.floor(i / 5) % 3]} />
+                );
+              })}
+              <circle cx="210" cy="688" r="20" fill="#f7d08a" />
+              <path d="M186 668 Q210 644 234 668" fill="none" stroke="#8a5a2b" strokeWidth="7" strokeLinecap="round" />
+            </svg>
+            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-lime-500/95 to-transparent pt-5 pb-1.5 text-center font-black">
+              {chapterState}
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="下一章"
+            disabled={chapter >= save.highestUnlocked}
+            className="flex h-12 w-10 items-center justify-center rounded-xl bg-white/20 text-xl font-black disabled:opacity-30 active:scale-95"
+            onClick={() =>
+              commitSave({
+                ...saveRef.current,
+                selectedChapter: Math.min(save.highestUnlocked, chapter + 1),
+              })
+            }
+          >
+            ▶
+          </button>
+        </div>
+        <div className="mt-2 text-center text-xs font-bold text-sky-100">
+          一條蛇 {info.totalSections} 段相連
+          {chapter >= save.highestUnlocked
+            ? ` · 首次過關 ⭐${info.winStars + info.firstClearBonus}${
+                MILESTONES.includes(chapter) ? ` · 里程碑 +${MILESTONE_STARS}` : ""
+              }`
+            : " · 已通關，重打不發星星"}
+        </div>
+
+        <div className="mt-4 flex items-stretch justify-center gap-2">
+          <button
+            type="button"
+            className="w-36 rounded-2xl border-b-4 border-amber-600 bg-gradient-to-b from-yellow-300 to-amber-400 py-2.5 text-amber-900 shadow-xl active:scale-[0.97]"
+            onClick={() => startChapter(chapter)}
+          >
+            <span className="block text-lg leading-tight font-black">新遊戲</span>
+            <span className="block text-xs leading-tight font-black">🎟 x1</span>
+          </button>
+          <button
+            type="button"
+            className="w-28 rounded-2xl border-b-4 border-sky-800 bg-gradient-to-b from-sky-400 to-sky-500 py-2.5 shadow-xl active:scale-[0.97]"
+            onClick={() => goScreen("talent")}
+          >
+            <span className="block text-lg leading-tight font-black">🌿 天賦</span>
+            <span className="block text-xs leading-tight font-bold">
+              {nextNode ? `下一級 ⭐${TALENT_COST}` : "已全滿"}
+            </span>
+          </button>
+        </div>
+        {save.stars >= TALENT_COST && nextNode && (
+          <div className="mt-2 text-center text-sm font-black text-yellow-200">
+            ⭐ 星星夠了，去天賦點等級 {nextNode.level}：{nextNode.name}
+          </div>
+        )}
+        <p className="mt-auto pt-4 pb-2 text-center text-xs leading-5 text-sky-100/90">
+          拖動左右移動莉亞，箭會自動連射。蛇身開局整條相連，打死中間的蛇段時前段會往回退、停在間隔處不會直接接回；打爆蛇段只會爆開、不會掉下來；+- 球本身沒血量，是搭載在蛇身上，
+          打掉搭載它的那段蛇，球才會掉下來：綠色 +球接住加攻擊，紅色 -球躲開。越後面的蛇段血量越厚，要靠接 +球把攻擊疊上去才打得動；
+          每局血量與 +- 球的位置、數值都會重新隨機，同章總難度相近，章節越後越難。蛇頭衝過紅線就失敗，消滅全部蛇段通關。
+          星星（天賦點數）只有第一次過關才會發，重打已通關的章節和失敗都不發。
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ drawing
+
+const FONT = `ui-rounded, "PingFang TC", "Microsoft JhengHei", sans-serif`;
+const DECOR = Array.from({ length: 60 }, (_, i) => {
+  const seed = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  const frac = seed - Math.floor(seed);
+  const seed2 = Math.sin(i * 269.5 + 183.3) * 28001.8384;
+  const frac2 = seed2 - Math.floor(seed2);
+  return { x: frac * WORLD_W, y: frac2 * WORLD_H, kind: i % 4, r: 2 + frac * 3 };
+});
+
+function roundRect(
+  ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number,
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawScene(
+  canvas: HTMLCanvasElement,
+  e: Engine,
+  view: { scale: number; ox: number; oy: number },
+  now: number,
+) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetW = Math.round(rect.width * dpr);
+  const targetH = Math.round(rect.height * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const scale = Math.min(rect.width / WORLD_W, rect.height / WORLD_H);
+  view.scale = scale;
+  view.ox = (rect.width - WORLD_W * scale) / 2;
+  view.oy = (rect.height - WORLD_H * scale) / 2;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#3f7d24";
+  ctx.fillRect(0, 0, rect.width, rect.height);
+  ctx.translate(view.ox, view.oy);
+  ctx.scale(scale, scale);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, WORLD_W, WORLD_H);
+  ctx.clip();
+
+  // grass
+  const grass = ctx.createLinearGradient(0, 0, 0, WORLD_H);
+  grass.addColorStop(0, "#67b83e");
+  grass.addColorStop(0.6, "#57a834");
+  grass.addColorStop(1, "#4c9a2a");
+  ctx.fillStyle = grass;
+  ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  for (const d of DECOR) {
+    if (d.kind === 0) {
+      ctx.fillStyle = "rgba(255,255,255,0.75)";
+      ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ffd23e";
+      ctx.beginPath(); ctx.arc(d.x, d.y, d.r * 0.45, 0, Math.PI * 2); ctx.fill();
+    } else if (d.kind === 1) {
+      ctx.fillStyle = "rgba(46,110,28,0.5)";
+      ctx.beginPath(); ctx.ellipse(d.x, d.y, d.r * 3.2, d.r * 1.7, 0, 0, Math.PI * 2); ctx.fill();
+    } else if (d.kind === 2) {
+      ctx.fillStyle = "#e4572e";
+      ctx.beginPath(); ctx.arc(d.x, d.y, d.r * 1.5, Math.PI, 0); ctx.fill();
+      ctx.fillStyle = "#fff3e0";
+      ctx.fillRect(d.x - d.r * 0.7, d.y, d.r * 1.4, d.r * 1.1);
+    } else {
+      ctx.strokeStyle = "rgba(38,96,24,0.55)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y);
+      ctx.quadraticCurveTo(d.x - 3, d.y - 7, d.x - 5, d.y - 10);
+      ctx.moveTo(d.x, d.y);
+      ctx.quadraticCurveTo(d.x + 3, d.y - 7, d.x + 5, d.y - 10);
+      ctx.stroke();
+    }
+  }
+
+  // dirt road
+  const tracePath = () => {
+    ctx.beginPath();
+    PATH_POINTS.forEach(([x, y], i) => {
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+  };
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  tracePath();
+  ctx.strokeStyle = "#b99c63";
+  ctx.lineWidth = 58;
+  ctx.stroke();
+  tracePath();
+  ctx.strokeStyle = "#dcc48f";
+  ctx.lineWidth = 50;
+  ctx.stroke();
+
+  // red fail line across the final drop
+  const failPos = pointAt(FAIL_S);
+  ctx.strokeStyle = "#ef2b4c";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(failPos.x - 24, failPos.y);
+  ctx.lineTo(failPos.x + 24, failPos.y);
+  ctx.stroke();
+
+  // the one continuous snake chain
+  for (const snake of e.snakes) drawSnake(ctx, snake, now);
+
+  // +- gate orbs dropping toward the archer: catch green, dodge red.
+  // (Snake body balls never drop; destroyed sections burst in place.)
+  for (const orb of e.fallingGates) {
+    // +- balls are ~88px in the video, i.e. ~34 units across here.
+    drawGateOrb(ctx, orb.x, orb.y, orb.value, now, orb.value, 17);
+  }
+
+  // arrows: cyan streaks
+  for (const arrow of e.arrows) {
+    const grad = ctx.createLinearGradient(arrow.x, arrow.y + 30, arrow.x, arrow.y - 8);
+    grad.addColorStop(0, "rgba(103,232,249,0)");
+    grad.addColorStop(1, "rgba(165,243,252,0.95)");
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(arrow.x, arrow.y + 30);
+    ctx.lineTo(arrow.x, arrow.y - 6);
+    ctx.stroke();
+    ctx.fillStyle = "#ecfeff";
+    ctx.beginPath();
+    ctx.moveTo(arrow.x, arrow.y - 13);
+    ctx.lineTo(arrow.x - 4, arrow.y - 3);
+    ctx.lineTo(arrow.x + 4, arrow.y - 3);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // archers + bonus plaque
+  for (const member of memberPositions(e.stats.members, e.heroX)) {
+    drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time);
+  }
+  drawPlaque(ctx, e);
+
+  // particles + floaters
+  for (const p of e.particles) {
+    ctx.globalAlpha = Math.max(0, 1 - p.life / p.maxLife);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const f of e.floaters) {
+    ctx.globalAlpha = Math.max(0, 1 - f.life / f.maxLife);
+    ctx.font = `900 ${f.size}px ${FONT}`;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "rgba(20,60,10,0.85)";
+    ctx.strokeText(f.text, f.x, f.y);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // leafy border vines
+  ctx.fillStyle = "#2e6e1c";
+  for (let y = 6; y < WORLD_H; y += 26) {
+    ctx.beginPath(); ctx.ellipse(4, y, 9, 15, 0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(WORLD_W - 4, y + 13, 9, 15, -0.4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = "#3f8f28";
+  for (let y = 18; y < WORLD_H; y += 26) {
+    ctx.beginPath(); ctx.ellipse(7, y, 6, 10, -0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(WORLD_W - 7, y + 13, 6, 10, 0.4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawGateOrb(
+  ctx: CanvasRenderingContext2D, x: number, y: number, value: number,
+  now: number, pulseSeed: number, radius: number,
+) {
+  const green = value > 0;
+  const pulse = 1 + Math.sin(now / 220 + pulseSeed) * 0.05;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(pulse, pulse);
+  const grad = ctx.createRadialGradient(-radius * 0.3, -radius * 0.35, 3, 0, 0, radius + 2);
+  grad.addColorStop(0, green ? "#d9ffb0" : "#ffd0d0");
+  grad.addColorStop(0.45, green ? "#5ed93e" : "#f43f4e");
+  grad.addColorStop(1, green ? "#2f9e1f" : "#b3122e");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.9)";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.font = `900 ${Math.round(radius * 0.88)}px ${FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = green ? "rgba(20,80,10,0.8)" : "rgba(90,0,20,0.8)";
+  const label = value > 0 ? `+${value}` : `${value}`;
+  ctx.strokeText(label, 0, 1);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(label, 0, 1);
+  ctx.restore();
+}
+
+function drawSnake(ctx: CanvasRenderingContext2D, snake: Snake, now: number) {
+  // One continuous chain, drawn tail to head so front balls overlap the
+  // ones behind. Balls still off the road (s < 0, tail yet to enter) are
+  // skipped rather than clamped onto the entry point, so the entering
+  // tail stays evenly spaced and connected to the section ahead.
+  const alive = aliveElements(snake);
+  for (let ei = alive.length - 1; ei >= 0; ei -= 1) {
+    const el = alive[ei];
+    if (!el) continue;
+    const color = SECTION_COLORS[el.colorIdx] ?? SECTION_COLORS[0];
+    if (!color) continue;
+    for (let i = el.balls - 1; i >= 0; i -= 1) {
+      const s = el.s - i * SPACING;
+      if (s < 0 || s > PATH_LENGTH) continue;
+      const pos = pointAt(s);
+      drawBall(ctx, pos.x, pos.y, pos.angle, color, el.flash);
+    }
+  }
+  // +- balls mounted on their carrier section's body, smaller than the
+  // body balls like the reference. They have no hp and no hp arc.
+  for (const gate of snake.gates) {
+    if (gate.dead) continue;
+    const carrier = snake.elements.find((el) => el.id === gate.carrierId);
+    if (!carrier || carrier.dead) continue;
+    const s = carrier.s - gate.ballOffset * SPACING;
+    if (s < 0 || s > PATH_LENGTH) continue;
+    const pos = pointAt(s);
+    drawGateOrb(ctx, pos.x, pos.y, gate.value, now, gate.id, 17);
+  }
+  // section HP numbers
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const el of alive) {
+    const midS = el.s - ((el.balls - 1) / 2) * SPACING;
+    if (midS < 0 || midS > PATH_LENGTH) continue;
+    const pos = pointAt(midS);
+    const label = String(Math.max(0, Math.ceil(el.hp)));
+    // Later chapters and tail sections carry much bigger HP numbers;
+    // shrink the digits so they stay on the body instead of spilling over
+    // the neighbouring sections.
+    const fontSize = label.length <= 3 ? 19 : label.length === 4 ? 16 : label.length === 5 ? 13 : 11;
+    ctx.font = `900 ${fontSize}px ${FONT}`;
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = "rgba(0,0,0,0.72)";
+    ctx.strokeText(label, pos.x, pos.y + 1);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(label, pos.x, pos.y + 1);
+  }
+  // A head on the front of each separated part and a tail tip on its
+  // rear, like the separate snakes in the video. Parts are split where
+  // a break left a gap; the unbroken chain is a single part.
+  let partIndex = 0;
+  for (let i = 0; i < alive.length; i += 1) {
+    const el = alive[i];
+    if (!el) continue;
+    const ahead = alive[i - 1];
+    const behind = alive[i + 1];
+    const isPartFront = !ahead || gapBetween(ahead, el) > SPACING;
+    const isPartRear = !behind || gapBetween(el, behind) > SPACING;
+    if (isPartFront) {
+      const s = el.s + 12;
+      if (s >= 0 && s <= PATH_LENGTH) {
+        const pos = pointAt(s);
+        drawHead(ctx, pos.x, pos.y, pos.angle, (snake.headColor + partIndex) % HEAD_COLORS.length, now);
+      }
+      partIndex += 1;
+    }
+    if (isPartRear && behind) {
+      // Tail tip pointing back toward the following part.
+      const s = el.s - (el.balls - 1) * SPACING - BALL_R - 4;
+      if (s >= 0 && s <= PATH_LENGTH) {
+        const pos = pointAt(s);
+        drawTailTip(ctx, pos.x, pos.y, pos.angle);
+      }
+    }
+  }
+}
+
+function drawTailTip(ctx: CanvasRenderingContext2D, x: number, y: number, angle: number) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.fillStyle = "#e11d48";
+  ctx.strokeStyle = "rgba(0,0,0,0.25)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(10, -13);
+  ctx.lineTo(-18, 0);
+  ctx.lineTo(10, 13);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBall(
+  ctx: CanvasRenderingContext2D, x: number, y: number, angle: number,
+  color: { body: string; dark: string; light: string }, flash: number,
+  alpha = 1,
+) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  const grad = ctx.createRadialGradient(-6, -9, 4, 0, 0, BALL_R);
+  grad.addColorStop(0, color.light);
+  grad.addColorStop(0.55, color.body);
+  grad.addColorStop(1, color.dark);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
+  ctx.fill();
+  // scale chevrons
+  ctx.strokeStyle = color.dark;
+  ctx.globalAlpha = alpha * 0.55;
+  ctx.lineWidth = 3;
+  for (const dx of [-10, 1, 12]) {
+    ctx.beginPath();
+    ctx.moveTo(dx - 7, -13);
+    ctx.lineTo(dx + 4, 0);
+    ctx.lineTo(dx - 7, 13);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "rgba(255,255,255,0.35)";
+  ctx.beginPath();
+  ctx.ellipse(-7, -11, 8, 5, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+  if (flash > 0) {
+    ctx.globalAlpha = alpha * flash * 0.6;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = alpha;
+  }
+  ctx.restore();
+}
+
+function drawHead(
+  ctx: CanvasRenderingContext2D, x: number, y: number, angle: number, colorIdx: number, now: number,
+) {
+  const color = HEAD_COLORS[colorIdx] ?? HEAD_COLORS[0];
+  if (!color) return;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  const wag = Math.sin(now / 130) * 0.06;
+  ctx.rotate(wag);
+  // Head is wider than the body in the video (~170px vs 123px body).
+  ctx.scale(1.3, 1.3);
+  // crest spikes
+  ctx.fillStyle = color.crest;
+  for (const [dx, dy, len] of [[-14, -10, 16], [-17, 0, 19], [-14, 10, 16]] as const) {
+    ctx.beginPath();
+    ctx.moveTo(dx, dy - 5);
+    ctx.lineTo(dx - len, dy);
+    ctx.lineTo(dx, dy + 5);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // skull
+  const grad = ctx.createRadialGradient(2, -6, 4, 0, 0, 24);
+  grad.addColorStop(0, color.body);
+  grad.addColorStop(1, color.body);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.ellipse(2, 0, 23, 18, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(0,0,0,0.25)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  // snout + jaw
+  ctx.fillStyle = color.body;
+  ctx.beginPath();
+  ctx.ellipse(18, 3, 12, 9, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#7f1d2d";
+  ctx.beginPath();
+  ctx.ellipse(20, 6, 9, 4.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // fangs
+  ctx.fillStyle = "#ffffff";
+  for (const dy of [1, 10]) {
+    ctx.beginPath();
+    ctx.moveTo(24, dy);
+    ctx.lineTo(27, dy + 2);
+    ctx.lineTo(23, dy + 5);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // tongue
+  ctx.strokeStyle = "#ff5d8f";
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(28, 6);
+  ctx.lineTo(36, 6);
+  ctx.moveTo(36, 6);
+  ctx.lineTo(40, 2.5);
+  ctx.moveTo(36, 6);
+  ctx.lineTo(40, 9.5);
+  ctx.stroke();
+  // angry eyes
+  for (const dy of [-9, 9]) {
+    ctx.fillStyle = "#1a1a1a";
+    ctx.beginPath();
+    ctx.ellipse(8, dy, 7.5, 6, dy < 0 ? -0.5 : 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = color.eye;
+    ctx.beginPath();
+    ctx.ellipse(9.5, dy, 3.4, 4.4, dy < 0 ? -0.5 : 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#111";
+    ctx.beginPath();
+    ctx.ellipse(10.5, dy, 1.4, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawArcher(
+  ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean, now: number, time: number,
+) {
+  const bob = Math.sin(now / 180 + x) * 1.6;
+  const s = hero ? 1.18 : 1;
+  ctx.save();
+  ctx.translate(x, y + bob);
+  ctx.scale(s, s);
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,0.22)";
+  ctx.beginPath();
+  ctx.ellipse(0, 30 - bob, 17, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // dress
+  ctx.fillStyle = hero ? "#1f9d8a" : "#3b82c4";
+  ctx.beginPath();
+  ctx.moveTo(-13, 28);
+  ctx.quadraticCurveTo(-11, 2, -6, -6);
+  ctx.lineTo(6, -6);
+  ctx.quadraticCurveTo(11, 2, 13, 28);
+  ctx.quadraticCurveTo(0, 33, -13, 28);
+  ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.85)";
+  ctx.fillRect(-13, 24, 26, 3.5);
+  // arms raised to the bow
+  ctx.strokeStyle = "#f2c894";
+  ctx.lineWidth = 5.5;
+  ctx.lineCap = "round";
+  const recoil = Math.sin(time * Math.PI * 2 * 3.75) * 1.2;
+  ctx.beginPath();
+  ctx.moveTo(-5, -2);
+  ctx.quadraticCurveTo(-16, -14, -19, -26 + recoil);
+  ctx.moveTo(5, -2);
+  ctx.quadraticCurveTo(16, -14, 19, -26 + recoil);
+  ctx.stroke();
+  // hair (back of head, seen from behind like the reference)
+  const hair = ctx.createLinearGradient(0, -30, 0, 16);
+  hair.addColorStop(0, "#f7d08a");
+  hair.addColorStop(1, "#e8a94e");
+  ctx.fillStyle = hair;
+  ctx.beginPath();
+  ctx.ellipse(0, -12, 12, 15, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(0, 2, 8.5, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // hair ornament
+  ctx.fillStyle = "#2fb9e8";
+  ctx.beginPath();
+  ctx.arc(10, -20, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(10, -20, 1.7, 0, Math.PI * 2);
+  ctx.fill();
+  // bow overhead
+  ctx.strokeStyle = "#7a4a21";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(0, -14 + recoil, 24, Math.PI * 1.12, Math.PI * 1.88);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,255,255,0.85)";
+  ctx.lineWidth = 1.4;
+  const bx = Math.cos(Math.PI * 1.12) * 24;
+  const by = -14 + recoil + Math.sin(Math.PI * 1.12) * 24;
+  ctx.beginPath();
+  ctx.moveTo(bx, by);
+  ctx.lineTo(0, -26 + recoil);
+  ctx.lineTo(-bx, by);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawPlaque(ctx: CanvasRenderingContext2D, e: Engine) {
+  const pulse = 1 + e.plaquePulse * 0.22;
+  ctx.save();
+  ctx.translate(e.heroX, ARCHER_Y - 80);
+  ctx.scale(pulse, pulse);
+  // glow cone down to the archer
+  const cone = ctx.createLinearGradient(0, 14, 0, 44);
+  cone.addColorStop(0, "rgba(190,242,100,0.35)");
+  cone.addColorStop(1, "rgba(190,242,100,0)");
+  ctx.fillStyle = cone;
+  ctx.beginPath();
+  ctx.moveTo(-30, 12);
+  ctx.lineTo(30, 12);
+  ctx.lineTo(10, 46);
+  ctx.lineTo(-10, 46);
+  ctx.closePath();
+  ctx.fill();
+  const positive = e.bonus >= 0;
+  const grad = ctx.createLinearGradient(0, -17, 0, 17);
+  if (positive) {
+    grad.addColorStop(0, "#d8f76a");
+    grad.addColorStop(1, "#8fd41f");
+  } else {
+    grad.addColorStop(0, "#fca5a5");
+    grad.addColorStop(1, "#ef4444");
+  }
+  ctx.fillStyle = grad;
+  roundRect(ctx, -42, -17, 84, 34, 9);
+  ctx.fill();
+  ctx.strokeStyle = positive ? "#5c8a12" : "#991b1b";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  // corner ornaments
+  ctx.fillStyle = "#f59e0b";
+  for (const [cx, cy] of [[-42, -17], [42, -17], [-42, 17], [42, 17]] as const) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.font = `900 21px ${FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = positive ? "rgba(50,90,5,0.75)" : "rgba(90,0,0,0.75)";
+  const label = e.bonus >= 0 ? `+${e.bonus}` : `${e.bonus}`;
+  ctx.strokeText(label, 0, 1);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(label, 0, 1);
+  ctx.restore();
+}
