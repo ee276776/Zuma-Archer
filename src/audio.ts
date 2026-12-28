@@ -393,6 +393,51 @@ class GameAudio {
     });
   }
 
+  /** Demon section charging a fireball: a low rising growl, throttled
+   *  so several demons charging at once do not stack up. */
+  demonCharge() {
+    if (!this.ready() || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (now - this.lastClangAt < 0.2) return;
+    this.lastClangAt = now;
+    this.tone({
+      freq: 98, slideTo: 196, dur: 0.55, type: "sawtooth", vol: 0.045, dest: "sfx",
+    });
+    this.noise({
+      dur: 0.5, vol: 0.03, dest: "sfx", filterType: "bandpass",
+      freq: 500, freqEnd: 1600, q: 2,
+    });
+  }
+
+  /** Fireball launched straight down at the archer. */
+  fireballLaunch() {
+    if (!this.ready()) return;
+    this.noise({
+      dur: 0.34, vol: 0.11, dest: "sfx", filterType: "bandpass",
+      freq: 1800, freqEnd: 420, q: 1.3,
+    });
+    this.tone({
+      freq: 392, slideTo: 147, dur: 0.3, type: "triangle", vol: 0.07, dest: "sfx",
+    });
+  }
+
+  /** Fireball hits the archer: attack drops, escalating each hit. */
+  fireballHit() {
+    if (!this.ready()) return;
+    this.noise({
+      dur: 0.3, vol: 0.18, dest: "sfx", filterType: "lowpass",
+      freq: 1100, freqEnd: 160,
+    });
+    this.tone({
+      freq: 220, slideTo: 82, dur: 0.32, type: "sawtooth", vol: 0.09, dest: "sfx",
+    });
+    [659, 494, 330].forEach((f, i) =>
+      this.tone({
+        freq: f, dur: 0.14, type: "square", vol: 0.04, dest: "sfx", delay: i * 0.07,
+      }),
+    );
+  }
+
   gateDrop(green: boolean) {
     if (!this.ready()) return;
     if (green) {

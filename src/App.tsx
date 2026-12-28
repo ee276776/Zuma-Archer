@@ -4,6 +4,10 @@ import {
   ELEMENT_INFO,
   ELEMENT_UNLOCK_TALENT,
   EXPLOSION_RADIUS,
+  FIREBALL_CHARGE_SECONDS,
+  FIREBALL_INTERVAL_MAX,
+  FIREBALL_INTERVAL_MIN,
+  FIREBALL_SPEED,
   EXPLOSION_SPLASH_MULT,
   FAIL_S,
   FREEZE_IMMUNE_SECONDS,
@@ -16,6 +20,7 @@ import {
   MILESTONE_STARS,
   PATH_LENGTH,
   PATH_POINTS,
+  PIERCE_UNLOCK_TALENT,
   SECTION_COLORS,
   TALENTS,
   TALENT_COST,
@@ -124,11 +129,29 @@ interface SectionEl {
   /** Steel section: normal arrows are blocked (no damage, no piercing
    *  through); only the elemental arrow hurts it, except while frozen. */
   steel: boolean;
+  /** Demon section (appears once the piercing arrow is unlocked):
+   *  thicker HP, and it periodically charges a fireball that falls
+   *  straight down a locked column toward the archer. */
+  demon: boolean;
+  /** Seconds until this demon starts charging its next fireball.
+   *  Only counts down while the demon is on the field and not frozen. */
+  fireCooldown: number;
+  /** Seconds of charge left before the fireball launches; 0 = not
+   *  charging. The column (chargeX/chargeY) is locked when the charge
+   *  starts and telegraphed with a dashed line, so it can be dodged. */
+  chargeLeft: number;
+  chargeX: number;
+  chargeY: number;
   /** Engine time until which this section is frozen in place, blocking
    *  the sections behind it. 0 = not frozen. */
   frozenUntil: number;
   /** Engine time until which this section cannot be frozen again. */
   freezeImmuneUntil: number;
+}
+/** A demon fireball falling straight down its locked column. It never
+ *  homes: move out of the column to dodge it. */
+interface Fireball {
+  x: number; y: number; dead: boolean;
 }
 interface GateEl {
   id: number;
@@ -172,7 +195,14 @@ interface Floater {
 interface Engine {
   phase: Phase; chapter: number; stats: TeamStats; snakes: Snake[]; arrows: Arrow[];
   particles: Particle[]; floaters: Floater[]; effects: VisualEffect[];
-  fallingGates: FallingGate[];
+  fallingGates: FallingGate[]; fireballs: Fireball[];
+  /** Fireballs that have hit the archer this run, across all demons.
+   *  The next hit costs attack -(fireballHits + 1): -1, then -2, -3... */
+  fireballHits: number;
+  /** Whether this run fields demon sections (piercing arrow owned). */
+  demonsActive: boolean;
+  /** Red flash timer after a fireball hit. */
+  heroFlash: number;
   heroX: number; heroTargetX: number;
   bonus: number; plaquePulse: number; time: number; fireTimer: number;
   /** Volleys fired this run; every 5th also fires the elemental arrow. */
@@ -188,17 +218,23 @@ interface Hud {
   element: ElementKind | null;
   /** Normal volleys already fired toward the next elemental arrow (0-4). */
   elementCharge: number;
+  /** Demon sections are in this run (piercing arrow owned). */
+  demonsActive: boolean;
+  /** Fireball hits taken this run; the next hit costs -(this + 1) attack. */
+  fireballHits: number;
 }
 interface RunResult {
   win: boolean; chapter: number; stars: number; base: number; firstClear: number;
   milestone: number; isFirstClear: boolean;
   progress: number; sectionsKilled: number; sectionsTotal: number;
+  fireballHits: number;
 }
 
 function makeEngine(): Engine {
   return {
     phase: "idle", chapter: 1, stats: computeStats(0, 0), snakes: [], arrows: [],
-    particles: [], floaters: [], effects: [], fallingGates: [],
+    particles: [], floaters: [], effects: [], fallingGates: [], fireballs: [],
+    fireballHits: 0, demonsActive: false, heroFlash: 0,
     heroX: WORLD_W / 2, heroTargetX: WORLD_W / 2,
     bonus: 0, plaquePulse: 0, time: 0, fireTimer: 0, volleyCount: 0,
     clangFloaterAt: -10, totalHp: 1, dealtHp: 0,
@@ -267,7 +303,7 @@ export function App() {
   const [result, setResult] = useState<RunResult | null>(null);
   const [hud, setHud] = useState<Hud>({
     progress: 0, bonus: 0, attack: 1, sectionsKilled: 0, sectionsTotal: 0,
-    element: null, elementCharge: 0,
+    element: null, elementCharge: 0, demonsActive: false, fireballHits: 0,
   });
   const [notice, setNotice] = useState("");
   const [saveOk, setSaveOk] = useState(true);
@@ -291,6 +327,7 @@ export function App() {
 
   const stats = computeStats(save.talent, save.endless, save.element);
   const elementUnlocked = save.talent >= ELEMENT_UNLOCK_TALENT;
+  const pierceUnlocked = save.talent >= PIERCE_UNLOCK_TALENT;
   const chapter = save.selectedChapter;
   const info = chapterInfo(chapter);
 
@@ -324,6 +361,8 @@ export function App() {
       sectionsTotal: e.sectionsTotal,
       element: e.stats.element,
       elementCharge: e.volleyCount % ELEMENT_EVERY_VOLLEYS,
+      demonsActive: e.demonsActive,
+      fireballHits: e.fireballHits,
     });
   }
   function vibrate(pattern: number | number[]) {
@@ -551,8 +590,12 @@ export function App() {
     const rng = runRng();
     const steelEnabled =
       saveRef.current.talent >= ELEMENT_UNLOCK_TALENT && !!saveRef.current.element;
-    const layout = buildChapterLayout(ch, rng, steelEnabled);
+    // Once the piercing arrow is owned, demon sections join the chain:
+    // thicker, and each drops fireballs straight down at the archer.
+    const demonEnabled = saveRef.current.talent >= PIERCE_UNLOCK_TALENT;
+    const layout = buildChapterLayout(ch, rng, steelEnabled, demonEnabled);
     const steelSet = new Set(layout.steelIndices);
+    const demonSet = new Set(layout.demonIndices);
     // One snake, one chain at the start: every section (including the
     // last few at the tail) is generated back-to-back at exact ball
     // spacing, no gaps. +- balls are mounted on a section's body; they
@@ -570,7 +613,10 @@ export function App() {
       elements.push({
         kind: "section", id: nextId++, colorIdx, hp, hpMax: hp, balls,
         s: cursor, flash: 0, dead: false, retreatLeft: 0,
-        steel: steelSet.has(i), frozenUntil: 0, freezeImmuneUntil: 0,
+        steel: steelSet.has(i), demon: demonSet.has(i),
+        // Staggered first shots so demons never open with a synced volley.
+        fireCooldown: 1.6 + rng() * 2.6, chargeLeft: 0, chargeX: 0, chargeY: 0,
+        frozenUntil: 0, freezeImmuneUntil: 0,
       });
       cursor -= balls * SPACING;
       colorIdx = (colorIdx + 1 + Math.floor(rng() * 2)) % 3;
@@ -599,7 +645,8 @@ export function App() {
     );
     e.snakes = snakes;
     e.arrows = []; e.particles = []; e.floaters = []; e.effects = [];
-    e.fallingGates = [];
+    e.fallingGates = []; e.fireballs = [];
+    e.fireballHits = 0; e.demonsActive = demonEnabled; e.heroFlash = 0;
     e.heroX = WORLD_W / 2; e.heroTargetX = WORLD_W / 2;
     e.bonus = 0; e.plaquePulse = 0; e.time = 0; e.fireTimer = 0.25;
     e.volleyCount = 0; e.clangFloaterAt = -10;
@@ -642,9 +689,14 @@ export function App() {
         kills: current.stats.kills + e.sectionsKilled,
       },
     });
+    e.fireballs = [];
+    for (const snake of e.snakes) {
+      for (const el of snake.elements) el.chargeLeft = 0;
+    }
     setResult({
       win, chapter: e.chapter, stars, base, firstClear, milestone, isFirstClear, progress,
       sectionsKilled: e.sectionsKilled, sectionsTotal: e.sectionsTotal,
+      fireballHits: e.fireballHits,
     });
     syncHud();
     if (win) {
@@ -688,7 +740,9 @@ export function App() {
   function burstSection(section: SectionEl) {
     const color = section.steel
       ? { body: "#cbd5e1", dark: "#64748b", light: "#f1f5f9" }
-      : SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
+      : section.demon
+        ? DEMON_COLOR
+        : SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
     for (let i = 0; i < section.balls; i += 1) {
       const s = section.s - i * SPACING;
       if (s < 0 || s > PATH_LENGTH) continue;
@@ -729,10 +783,13 @@ export function App() {
     );
     const color = section.steel
       ? { body: "#cbd5e1" }
-      : SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
+      : section.demon
+        ? { body: "#ff5a1f" }
+        : SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
     burst(target.x, target.y, color?.body ?? "#fff", 3, 70);
     if (section.hp <= 0 && !section.dead) {
       section.dead = true;
+      section.chargeLeft = 0; // a charging demon dies before it can fire
       e.sectionsKilled += 1;
       burstSection(section);
       burst(target.x, target.y, color?.body ?? "#fff", 10, 120);
@@ -1014,6 +1071,85 @@ export function App() {
       }
     }
 
+    // Demon sections charge and drop fireballs straight down a locked
+    // column. The charge is telegraphed (dashed line + growing orb) so
+    // the player can step out of the column; the fireball itself never
+    // homes. A frozen demon neither charges nor fires, and killing a
+    // demon mid-charge cancels its shot. Demons still off the field do
+    // not count down, so entering demons never fire instantly.
+    e.heroFlash = Math.max(0, e.heroFlash - dt * 2.2);
+    for (const snake of e.snakes) {
+      for (const el of snake.elements) {
+        if (!el.demon || el.dead) continue;
+        if (e.time < el.frozenUntil) continue;
+        if (el.chargeLeft > 0) {
+          el.chargeLeft -= dt;
+          if (el.chargeLeft <= 0) {
+            el.chargeLeft = 0;
+            el.fireCooldown =
+              FIREBALL_INTERVAL_MIN +
+              Math.random() * (FIREBALL_INTERVAL_MAX - FIREBALL_INTERVAL_MIN);
+            e.fireballs.push({ x: el.chargeX, y: el.chargeY, dead: false });
+            burst(el.chargeX, el.chargeY, "#ff7a1a", 10, 110);
+            gameAudio.fireballLaunch();
+          }
+          continue;
+        }
+        const centre = sectionCentre(el);
+        if (!centre || !sectionOnField(el)) continue;
+        el.fireCooldown -= dt;
+        if (el.fireCooldown <= 0) {
+          if (centre.y >= ARCHER_Y - 150) {
+            // Too close to the archer (final drop): no point-blank shots.
+            el.fireCooldown = 0.6;
+            continue;
+          }
+          el.chargeLeft = FIREBALL_CHARGE_SECONDS;
+          el.chargeX = centre.x;
+          el.chargeY = centre.y;
+          gameAudio.demonCharge();
+        }
+      }
+    }
+    for (const fb of e.fireballs) {
+      if (fb.dead) continue;
+      fb.y += FIREBALL_SPEED * dt;
+      if (Math.random() < 0.65) {
+        e.particles.push({
+          x: fb.x + (Math.random() - 0.5) * 12, y: fb.y - 12,
+          vx: (Math.random() - 0.5) * 30, vy: -46 - Math.random() * 40,
+          life: 0, maxLife: 0.3 + Math.random() * 0.22,
+          color: Math.random() < 0.5 ? "#ff7a1a" : "#ffd23e",
+          r: 2.4 + Math.random() * 3.4,
+        });
+      }
+      // Hit: the fireball reaches the archer's row inside her column.
+      // Only the hero counts; squad members are not targeted.
+      if (fb.y >= ARCHER_Y - 24 && Math.abs(fb.x - e.heroX) <= 26) {
+        fb.dead = true;
+        e.fireballHits += 1;
+        const penalty = e.fireballHits; // -1, then -2, -3... across demons
+        e.bonus = Math.max(-(e.stats.attack - 1), e.bonus - penalty);
+        e.plaquePulse = 1;
+        e.heroFlash = 1;
+        floater(e.heroX, ARCHER_Y - 104, `🔥 火球命中！攻擊 -${penalty}`, "#ff8a3d", 23);
+        burst(e.heroX, ARCHER_Y - 18, "#ff5a1f", 22, 170);
+        burst(e.heroX, ARCHER_Y - 18, "#ffd23e", 12, 120);
+        gameAudio.fireballHit();
+        vibrate([60, 40, 60]);
+        syncHud();
+        continue;
+      }
+      if (fb.y > ARCHER_Y + 42) {
+        fb.dead = true;
+        burst(fb.x, ARCHER_Y + 38, "#ff7a1a", 8, 80);
+        if (Math.abs(fb.x - e.heroX) < 86) {
+          floater(fb.x, ARCHER_Y + 8, "閃開了！", "#b6ff5e", 15);
+        }
+      }
+    }
+    e.fireballs = e.fireballs.filter((fb) => !fb.dead);
+
     e.fireTimer -= dt;
     const interval = 1 / e.stats.fireRate;
     while (e.fireTimer <= 0) {
@@ -1201,7 +1337,11 @@ export function App() {
     if (current.talent < TALENTS.length) {
       commitSave({ ...current, stars: current.stars - TALENT_COST, talent: current.talent + 1 });
       const node = TALENTS[current.talent];
-      setNotice(`等級 ${current.talent + 1} 解鎖：${node?.name ?? ""}`);
+      setNotice(
+        current.talent + 1 === PIERCE_UNLOCK_TALENT
+          ? `等級 ${current.talent + 1} 解鎖：${node?.name ?? ""}。😈 惡魔蛇也會開始出沒：血量較厚、會垂直射火球，中彈攻擊 -1、-2、-3…遞減，要閃躲！`
+          : `等級 ${current.talent + 1} 解鎖：${node?.name ?? ""}`,
+      );
       if (current.talent + 1 === ELEMENT_UNLOCK_TALENT && !current.element) {
         setPendingChapter(null);
         setShowElementChoice(true);
@@ -1311,9 +1451,11 @@ export function App() {
             </button>
           </div>
           <div className="pointer-events-none absolute inset-x-0 top-9 text-center text-[11px] font-bold text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.6)]">
-            {hud.element
-              ? "拖動移動莉亞 · 接綠球躲紅球 · 鋼鐵蛇要用元素箭打"
-              : "拖動移動莉亞 · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開"}
+            {hud.demonsActive
+              ? "😈 惡魔蛇火球垂直落下，看到紅色虛線快閃開！中彈攻擊遞減"
+              : hud.element
+                ? "拖動移動莉亞 · 接綠球躲紅球 · 鋼鐵蛇要用元素箭打"
+                : "拖動移動莉亞 · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開"}
           </div>
           {hud.element && (
             <div
@@ -1335,6 +1477,15 @@ export function App() {
               {hud.elementCharge >= ELEMENT_EVERY_VOLLEYS - 1 && (
                 <span className="text-yellow-300">下一輪！</span>
               )}
+            </div>
+          )}
+          {hud.demonsActive && (
+            <div
+              className="pointer-events-none absolute top-14 right-3 flex items-center gap-1.5 rounded-full bg-black/45 px-2.5 py-1 text-xs font-black text-orange-200"
+              aria-label={`惡魔蛇火球已命中 ${hud.fireballHits} 發，下一發命中攻擊減 ${hud.fireballHits + 1}`}
+            >
+              <span aria-hidden>😈🔥</span>
+              <span>下一發命中 攻擊 -{hud.fireballHits + 1}</span>
             </div>
           )}
           {/* back arrow, bottom-left like the reference */}
@@ -1361,6 +1512,9 @@ export function App() {
                   攻擊 {hud.attack}（門加成 {hud.bonus >= 0 ? `+${hud.bonus}` : hud.bonus}）
                   {hud.element
                     ? ` · ${ELEMENT_INFO[hud.element].icon}${ELEMENT_INFO[hud.element].name}每5輪射出`
+                    : ""}
+                  {hud.demonsActive
+                    ? ` · 😈火球已中 ${hud.fireballHits} 發，下一發攻擊 -${hud.fireballHits + 1}`
                     : ""}
                 </p>
                 <button
@@ -1415,6 +1569,11 @@ export function App() {
                   <div className="text-lime-300">
                     消滅蛇段 {result.sectionsKilled}/{result.sectionsTotal}
                   </div>
+                  {result.fireballHits > 0 && (
+                    <div className="text-orange-300">
+                      😈 被惡魔蛇火球打中 {result.fireballHits} 發
+                    </div>
+                  )}
                 </div>
                 {result.win && (
                   <button
@@ -1511,6 +1670,11 @@ export function App() {
                       {node.level === ELEMENT_UNLOCK_TALENT && (
                         <span className="block text-xs font-bold">
                           ＋ 解鎖元素箭 3 擇 1（爆炸／閃電／冰凍），鋼鐵蛇開始出沒
+                        </span>
+                      )}
+                      {node.level === PIERCE_UNLOCK_TALENT && (
+                        <span className="block text-xs font-bold">
+                          ＋ 😈 惡魔蛇開始出沒：血厚、垂直火球要閃躲，中彈攻擊 -1、-2、-3…遞減（數量最多關卡段數 1/5）
                         </span>
                       )}
                       {isNext && <span className="text-xs font-bold">下一級 · 點按升級</span>}
@@ -1795,7 +1959,7 @@ export function App() {
           </button>
         </div>
         <div className="mt-2 text-center text-xs font-bold text-sky-100">
-          一條蛇 {info.totalSections} 段相連{elementUnlocked && save.element ? " · 含鋼鐵蛇（普通箭格擋）" : ""}
+          一條蛇 {info.totalSections} 段相連{elementUnlocked && save.element ? " · 含鋼鐵蛇（普通箭格擋）" : ""}{pierceUnlocked ? " · 含😈惡魔蛇（火球閃躲）" : ""}
           {chapter >= save.highestUnlocked
             ? ` · 首次過關 ⭐${info.winStars + info.firstClearBonus}${
                 MILESTONES.includes(chapter) ? ` · 里程碑 +${MILESTONE_STARS}` : ""
@@ -1847,6 +2011,8 @@ export function App() {
           每局血量與 +- 球的位置、數值都會重新隨機，同章總難度相近，章節越後越難。消滅全部蛇段通關。
           天賦等級 {ELEMENT_UNLOCK_TALENT} 解鎖元素箭 3 擇 1（爆炸／閃電／冰凍）：每 4 輪普通射擊後第 5 輪額外射出，普通箭照常連射，元素箭不吃穿透。
           解鎖後灰色鋼鐵蛇會出沒，普通箭會被它格擋、穿不過去，必須用元素箭打倒（它血量較少；被冰凍時普通箭可以傷它）。
+          天賦等級 {PIERCE_UNLOCK_TALENT} 點出貫穿之箭後，😈 惡魔蛇會出沒（數量不多，最多關卡蛇段總數的 1/5）：血量比較厚，還會蓄力後朝你垂直射下火球，
+          看到紅色虛線就離開那一欄閃躲；每中一發攻擊遞減，第一發 -1、第二發 -2、第三發 -3，不同惡魔蛇之間累加（每局重新計算）。
           星星（天賦點數）只有第一次過關才會發，重打已通關的章節和失敗都不發。
         </p>
       </div>
@@ -1973,6 +2139,37 @@ function drawScene(
   // the one continuous snake chain
   for (const snake of e.snakes) drawSnake(ctx, snake, now, e.time);
 
+  // demon fireball telegraphs: dashed vertical line down the locked
+  // column plus a growing charge orb, so the player can step aside.
+  for (const snake of e.snakes) {
+    for (const el of snake.elements) {
+      if (!el.demon || el.dead || el.chargeLeft <= 0) continue;
+      const k = 1 - el.chargeLeft / FIREBALL_CHARGE_SECONDS;
+      ctx.save();
+      ctx.globalAlpha = 0.35 + k * 0.45;
+      ctx.strokeStyle = "#ff3b1f";
+      ctx.lineWidth = 2.5 + k * 2.5;
+      ctx.setLineDash([10, 8]);
+      ctx.lineDashOffset = -now / 28;
+      ctx.beginPath();
+      ctx.moveTo(el.chargeX, el.chargeY + 16);
+      ctx.lineTo(el.chargeX, ARCHER_Y + 38);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // landing marker on the archer row
+      ctx.globalAlpha = 0.5 + k * 0.5;
+      ctx.strokeStyle = "#ff8a3d";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(el.chargeX, ARCHER_Y + 34, 24 + Math.sin(now / 90) * 3, 8, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      drawFireball(ctx, el.chargeX, el.chargeY - 6, now, 0.45 + k * 0.75);
+    }
+  }
+  // fireballs in flight: straight down, no homing
+  for (const fb of e.fireballs) drawFireball(ctx, fb.x, fb.y, now, 1);
+
   // +- gate orbs dropping toward the archer: catch green, dodge red.
   // (Snake body balls never drop; destroyed sections burst in place.)
   for (const orb of e.fallingGates) {
@@ -2033,6 +2230,12 @@ function drawScene(
     drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time, volleyPhase, e.stats.arrowsPerMember, skin);
   }
   drawPlaque(ctx, e);
+
+  // red flash when a fireball just hit the archer
+  if (e.heroFlash > 0) {
+    ctx.fillStyle = `rgba(255,60,20,${(e.heroFlash * 0.2).toFixed(3)})`;
+    ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  }
 
   // particles + floaters
   for (const p of e.particles) {
@@ -2103,6 +2306,53 @@ function drawGateOrb(
 }
 
 const STEEL_COLOR = { body: "#94a3b8", dark: "#475569", light: "#e2e8f0" };
+/** Demon sections: dark violet-black body with ember light, so they
+ *  read as a threat at a glance next to the bright normal sections. */
+const DEMON_COLOR = { body: "#4a1538", dark: "#24081c", light: "#93356b" };
+
+/** A demon fireball (or its charging orb, scaled by `scale`): glowing
+ *  core with a flickering flame tail pointing up, against the fall. */
+function drawFireball(
+  ctx: CanvasRenderingContext2D, x: number, y: number, now: number, scale: number,
+) {
+  const flicker = 1 + Math.sin(now / 46 + x) * 0.14;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  const halo = ctx.createRadialGradient(0, 0, 2, 0, 0, 34 * flicker);
+  halo.addColorStop(0, "rgba(255,150,40,0.75)");
+  halo.addColorStop(1, "rgba(255,60,10,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, 34 * flicker, 0, Math.PI * 2);
+  ctx.fill();
+  // flame tail
+  ctx.fillStyle = "#ff5a1f";
+  ctx.beginPath();
+  ctx.moveTo(-11, -4);
+  ctx.quadraticCurveTo(-7, -30 * flicker, 0, -42 * flicker);
+  ctx.quadraticCurveTo(7, -30 * flicker, 11, -4);
+  ctx.quadraticCurveTo(0, 3, -11, -4);
+  ctx.fill();
+  ctx.fillStyle = "#ff9a2e";
+  ctx.beginPath();
+  ctx.moveTo(-7, -3);
+  ctx.quadraticCurveTo(-4, -20 * flicker, 0, -28 * flicker);
+  ctx.quadraticCurveTo(4, -20 * flicker, 7, -3);
+  ctx.quadraticCurveTo(0, 2, -7, -3);
+  ctx.fill();
+  // core
+  const core = ctx.createRadialGradient(-3, -3, 1, 0, 0, 15);
+  core.addColorStop(0, "#fff7d6");
+  core.addColorStop(0.45, "#ffd23e");
+  core.addColorStop(0.8, "#ff7a1a");
+  core.addColorStop(1, "#e63b12");
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.arc(0, 0, 14.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
 
 function drawSnake(
   ctx: CanvasRenderingContext2D, snake: Snake, now: number, time: number,
@@ -2117,14 +2367,16 @@ function drawSnake(
     if (!el) continue;
     const color = el.steel
       ? STEEL_COLOR
-      : SECTION_COLORS[el.colorIdx] ?? SECTION_COLORS[0];
+      : el.demon
+        ? DEMON_COLOR
+        : SECTION_COLORS[el.colorIdx] ?? SECTION_COLORS[0];
     if (!color) continue;
     const frozen = time < el.frozenUntil;
     for (let i = el.balls - 1; i >= 0; i -= 1) {
       const s = el.s - i * SPACING;
       if (s < 0 || s > PATH_LENGTH) continue;
       const pos = pointAt(s);
-      drawBall(ctx, pos.x, pos.y, pos.angle, color, el.flash, 1, el.steel, frozen);
+      drawBall(ctx, pos.x, pos.y, pos.angle, color, el.flash, 1, el.steel, frozen, el.demon);
     }
   }
   // +- balls mounted on their carrier section's body, smaller than the
@@ -2154,9 +2406,16 @@ function drawSnake(
     ctx.lineWidth = 4.5;
     ctx.strokeStyle = "rgba(0,0,0,0.72)";
     ctx.strokeText(label, pos.x, pos.y + 1);
-    ctx.fillStyle = time < el.frozenUntil ? "#a5f3fc" : el.steel ? "#fde68a" : "#ffffff";
+    ctx.fillStyle =
+      time < el.frozenUntil ? "#a5f3fc" : el.steel ? "#fde68a" : el.demon ? "#ffb37a" : "#ffffff";
     ctx.fillText(label, pos.x, pos.y + 1);
-    if (el.steel) {
+    if (el.demon) {
+      ctx.font = `900 15px ${FONT}`;
+      ctx.lineWidth = 3.5;
+      const icon = time < el.frozenUntil ? "❄" : el.chargeLeft > 0 ? "🔥" : "😈";
+      ctx.strokeText(icon, pos.x, pos.y - BALL_R - 6);
+      ctx.fillText(icon, pos.x, pos.y - BALL_R - 6);
+    } else if (el.steel) {
       ctx.font = `900 13px ${FONT}`;
       ctx.lineWidth = 3.5;
       ctx.strokeText(time < el.frozenUntil ? "❄" : "🛡", pos.x, pos.y - BALL_R - 4);
@@ -2185,7 +2444,7 @@ function drawSnake(
         const pos = pointAt(s);
         drawHead(
           ctx, pos.x, pos.y, pos.angle,
-          (snake.headColor + partIndex) % HEAD_COLORS.length, now, el.steel,
+          (snake.headColor + partIndex) % HEAD_COLORS.length, now, el.steel, el.demon,
         );
       }
       partIndex += 1;
@@ -2221,7 +2480,7 @@ function drawTailTip(ctx: CanvasRenderingContext2D, x: number, y: number, angle:
 function drawBall(
   ctx: CanvasRenderingContext2D, x: number, y: number, angle: number,
   color: { body: string; dark: string; light: string }, flash: number,
-  alpha = 1, steel = false, frozen = false,
+  alpha = 1, steel = false, frozen = false, demon = false,
 ) {
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -2248,6 +2507,32 @@ function drawBall(
       ctx.arc(rx, ry, 2.6, 0, Math.PI * 2);
       ctx.fill();
     }
+  }
+  if (demon) {
+    // ember rim, back spikes and glowing cracks
+    ctx.strokeStyle = "#ff5a1f";
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, BALL_R - 1.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "#2a0a20";
+    for (const dx of [-13, 0, 13]) {
+      ctx.beginPath();
+      ctx.moveTo(dx - 6, -BALL_R + 7);
+      ctx.lineTo(dx, -BALL_R - 8);
+      ctx.lineTo(dx + 6, -BALL_R + 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,90,31,0.8)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(255,122,26,0.9)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-15, 6); ctx.lineTo(-6, 1); ctx.lineTo(-9, 12);
+    ctx.moveTo(14, -8); ctx.lineTo(7, -2); ctx.lineTo(13, 7);
+    ctx.stroke();
   }
   // scale chevrons
   ctx.strokeStyle = color.dark;
@@ -2409,13 +2694,15 @@ function drawEffect(ctx: CanvasRenderingContext2D, fx: VisualEffect) {
 
 function drawHead(
   ctx: CanvasRenderingContext2D, x: number, y: number, angle: number,
-  colorIdx: number, now: number, steel = false,
+  colorIdx: number, now: number, steel = false, demon = false,
 ) {
   const base = HEAD_COLORS[colorIdx] ?? HEAD_COLORS[0];
   if (!base) return;
   const color = steel
     ? { body: "#94a3b8", crest: "#475569", eye: "#fbbf24" }
-    : base;
+    : demon
+      ? { body: "#4a1538", crest: "#ff5a1f", eye: "#ffb020" }
+      : base;
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angle);
@@ -2432,6 +2719,21 @@ function drawHead(
     ctx.lineTo(dx, dy + 5);
     ctx.closePath();
     ctx.fill();
+  }
+  if (demon) {
+    // curved horns sweeping back from the skull
+    ctx.fillStyle = "#1c0614";
+    ctx.strokeStyle = "rgba(255,90,31,0.85)";
+    ctx.lineWidth = 1.6;
+    for (const dy of [-13, 13]) {
+      ctx.beginPath();
+      ctx.moveTo(-2, dy);
+      ctx.quadraticCurveTo(-18, dy * 1.7, -30, dy * 1.35);
+      ctx.quadraticCurveTo(-16, dy * 0.95, -6, dy * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
   }
   // skull
   const grad = ctx.createRadialGradient(2, -6, 4, 0, 0, 24);

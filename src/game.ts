@@ -34,6 +34,29 @@ export const FREEZE_IMMUNE_SECONDS = 4;
  *  because normal arrows are blocked by it. */
 export const STEEL_HP_ATTACK_MULT = 4;
 
+/** Talent level that unlocks the piercing arrow (node 17 in the chain).
+ *  Once it is owned, demon sections start appearing in every chapter. */
+export const PIERCE_UNLOCK_TALENT = 17;
+/** Demon sections are thicker than normal ones: their HP is multiplied
+ *  by this, then the whole chain is rescaled back near the chapter
+ *  target (see buildChapterLayout) so the demon reads as a thick
+ *  section without inflating the chapter's total HP. */
+export const DEMON_HP_MULT = 1.7;
+/** Demons are kept rare: never more than this fraction of the chapter's
+ *  sections (the layout picks about 1 in 7, capped at 1 in 5). */
+export const DEMON_MAX_FRACTION = 1 / 5;
+/** A demon telegraphs its fireball for this long (dashed vertical line
+ *  locked on the column it will fall down) before launching, so the
+ *  player can dodge out of the column. */
+export const FIREBALL_CHARGE_SECONDS = 0.65;
+/** Fireball fall speed in world units/s: straight down, no homing. From
+ *  a middle row that gives roughly a second to move out of the column. */
+export const FIREBALL_SPEED = 300;
+/** Seconds between one demon's shots (random in this range, staggered
+ *  per demon so several demons do not volley in sync). */
+export const FIREBALL_INTERVAL_MIN = 4.0;
+export const FIREBALL_INTERVAL_MAX = 5.6;
+
 export const ELEMENT_INFO: Record<
   ElementKind,
   { name: string; icon: string; color: string; desc: string }
@@ -458,6 +481,12 @@ export interface ChapterLayout {
    *  while frozen, when normal arrows can damage them too. Empty before
    *  the elemental arrow is unlocked and chosen. */
   steelIndices: number[];
+  /** Indices of demon sections: thicker HP, and each one periodically
+   *  charges and drops a fireball straight down its column. Getting hit
+   *  costs attack, escalating -1, -2, -3... across all demons in the
+   *  run. Empty before the piercing arrow is unlocked; never more than
+   *  DEMON_MAX_FRACTION of the chapter's sections, never steel. */
+  demonIndices: number[];
   totalHp: number;
   greenTotal: number;
   redTotal: number;
@@ -489,6 +518,7 @@ export function buildChapterLayout(
   chapter: number,
   rng: () => number,
   steelEnabled = false,
+  demonEnabled = false,
 ): ChapterLayout {
   const info = chapterInfo(chapter);
   const total = info.totalSections;
@@ -514,7 +544,6 @@ export function buildChapterLayout(
   const steelIndices: number[] = [];
   if (steelEnabled) {
     const steelCount = Math.max(2, Math.min(4, Math.round(total * 0.14)));
-    const expected = expectedStatsForChapter(chapter);
     let guard = 0;
     while (steelIndices.length < steelCount && guard < 200) {
       guard += 1;
@@ -524,6 +553,49 @@ export function buildChapterLayout(
       steelIndices.push(idx);
     }
     steelIndices.sort((a, b) => a - b);
+  }
+
+  // Demon sections appear once the piercing arrow is unlocked. Kept
+  // rare (about 1 in 7 sections, never more than DEMON_MAX_FRACTION =
+  // 1 in 5 of the chapter), spaced apart, never steel, and never among
+  // the first sections or the tail-most one, so the player always has
+  // room to react to the first fireball. Their HP is multiplied by
+  // DEMON_HP_MULT, then the whole chain is rescaled to just under the
+  // chapter target: the demon stays much thicker than its neighbours,
+  // but the total HP does not grow, which offsets the attack the
+  // player may lose to fireball hits (stars cannot be farmed, so an
+  // HP spike here could soft-lock progression).
+  const demonIndices: number[] = [];
+  if (demonEnabled) {
+    const demonCount = Math.min(
+      Math.floor(total * DEMON_MAX_FRACTION),
+      Math.max(1, Math.floor(total / 7)),
+    );
+    let guard = 0;
+    while (demonIndices.length < demonCount && guard < 300) {
+      guard += 1;
+      const idx = 3 + Math.floor(rng() * Math.max(1, total - 4));
+      if (idx >= total - 1) continue;
+      if (steelIndices.includes(idx)) continue;
+      if (demonIndices.some((d) => Math.abs(d - idx) < 3)) continue;
+      demonIndices.push(idx);
+    }
+    demonIndices.sort((a, b) => a - b);
+    if (demonIndices.length > 0) {
+      for (const idx of demonIndices) {
+        hp[idx] = Math.max(3, Math.round((hp[idx] ?? 3) * DEMON_HP_MULT));
+      }
+      const sum = hp.reduce((acc, value) => acc + value, 0);
+      const scale = (hpTarget * 0.97) / Math.max(1, sum);
+      for (let i = 0; i < hp.length; i += 1) {
+        hp[i] = Math.max(3, Math.round((hp[i] ?? 3) * scale));
+      }
+    }
+  }
+
+  // Steel HP cap, applied after any demon rescale so steel stays thin.
+  if (steelIndices.length > 0) {
+    const expected = expectedStatsForChapter(chapter);
     for (const idx of steelIndices) {
       const expectedAttack = expected.attack + EXPECTED_BONUS_PER_KILL * idx;
       hp[idx] = Math.max(
@@ -589,6 +661,7 @@ export function buildChapterLayout(
     hp,
     gates,
     steelIndices,
+    demonIndices,
     totalHp: hp.reduce((sum, value) => sum + value, 0),
     greenTotal: greenValues.reduce((sum, value) => sum + value, 0),
     redTotal: redValues.reduce((sum, value) => sum + value, 0),
