@@ -3,6 +3,10 @@
 
 export const SAVE_KEY = "wang-ye-you-xi-save-v1";
 
+/** Archer appearance chosen in the menu: the elf archer from the
+ *  reference art, or the RO female archer sprite. */
+export type ArcherSkin = "elf" | "ro";
+
 export interface SaveData {
   version: 2;
   /** 星星: talent currency, 20 per talent level (as in the reference). */
@@ -16,6 +20,8 @@ export interface SaveData {
   sound: boolean;
   /** Background music on/off, separate from sound effects. */
   music: boolean;
+  /** Which archer appearance the squad uses. */
+  archerSkin: ArcherSkin;
   stats: { wins: number; fails: number; kills: number; plays: number };
   updatedAt: number;
 }
@@ -29,6 +35,7 @@ export const defaultSave: SaveData = {
   selectedChapter: 1,
   sound: true,
   music: true,
+  archerSkin: "elf",
   stats: { wins: 0, fails: 0, kills: 0, plays: 0 },
   updatedAt: 0,
 };
@@ -61,6 +68,7 @@ export function sanitizeSave(raw: unknown): SaveData {
     ),
     sound: r.sound !== false,
     music: r.music !== false,
+    archerSkin: r.archerSkin === "ro" ? "ro" : "elf",
     stats: {
       wins: clampInt(statsRaw.wins, 0, 999999, 0),
       fails: clampInt(statsRaw.fails, 0, 999999, 0),

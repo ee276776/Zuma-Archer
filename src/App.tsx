@@ -22,11 +22,18 @@ import {
   persistSave,
   pointAt,
   runRng,
+  type ArcherSkin,
   type SaveData,
   type TeamStats,
 } from "./game";
 import { gameAudio } from "./audio";
-import { archerBodyUrl, archerBowUrl, arrowUrl } from "./sprites";
+import {
+  archerBodyUrl,
+  archerBowUrl,
+  arrowUrl,
+  roArcherPreviewUrl,
+  roArcherUrl,
+} from "./sprites";
 
 /** Standalone (GitHub Pages) replacement for the Muse shell's top scrim:
  *  just reserves the device safe-area inset at the top of each screen. */
@@ -58,6 +65,20 @@ const arrowImg = loadSprite(arrowUrl);
 const spriteReady = (img: HTMLImageElement): boolean => img.complete && img.naturalWidth > 0;
 /** Sprite frame aspect (height / width) shared by the body and bow layers. */
 const ARCHER_ASPECT = 356 / 328;
+
+// RO female archer, composited offline from the RO game's own sprite
+// atlases (atkfix bow-archer-female body + head-1-female hair, north /
+// back view): cells 0-8 are the 9-frame bow attack, cells 9-11 the
+// standby-bow idle. One cell is 207x291 (native 69x97 at 3x); the feet
+// origin sits at (0.435, 0.835) of the cell. The hair is the full
+// back-view head cell anchored per frame at the RO client's atk-melee
+// head offsets for this action, so it stays planted on her shoulders
+// through the draw instead of floating above them.
+const roArcherImg = loadSprite(roArcherUrl);
+const RO_CELL_W = 207;
+const RO_CELL_H = 291;
+const RO_ORIGIN_X = 0.435;
+const RO_ORIGIN_Y = 0.835;
 
 type Screen = "home" | "battle" | "talent" | "save";
 type Phase = "idle" | "playing" | "paused" | "finished";
@@ -272,6 +293,73 @@ export function App() {
     commitSave({ ...saveRef.current, music: next });
     gameAudio.setEnabled(saveRef.current.sound, next);
     gameAudio.unlock();
+  }
+  function chooseArcherSkin(skin: ArcherSkin) {
+    if (saveRef.current.archerSkin === skin) return;
+    commitSave({ ...saveRef.current, archerSkin: skin });
+    gameAudio.unlock();
+    gameAudio.click();
+    setNotice(skin === "ro" ? "射手外觀：RO弓箭手" : "射手外觀：精靈射手");
+  }
+  /** Archer appearance picker, shared by the home menu and settings. */
+  function archerSkinPicker() {
+    const options: Array<{ skin: ArcherSkin; name: string }> = [
+      { skin: "elf", name: "精靈射手" },
+      { skin: "ro", name: "RO弓箭手" },
+    ];
+    return (
+      <div>
+        <div className="text-center text-sm font-black tracking-widest">射手外觀</div>
+        <div className="mt-1.5 flex justify-center gap-2" role="group" aria-label="射手外觀">
+          {options.map(({ skin, name }) => {
+            const selected = save.archerSkin === skin;
+            return (
+              <button
+                key={skin}
+                type="button"
+                aria-label={`射手外觀：${name}`}
+                aria-pressed={selected}
+                className={`flex w-32 flex-col items-center rounded-2xl border-2 px-2 pt-1.5 pb-2 active:scale-[0.97] ${
+                  selected
+                    ? "border-yellow-300 bg-yellow-400/25 shadow-lg"
+                    : "border-white/25 bg-black/20"
+                }`}
+                onClick={() => chooseArcherSkin(skin)}
+              >
+                <span className="relative block h-16 w-16">
+                  {skin === "elf" ? (
+                    <>
+                      <img
+                        src={archerBodyUrl}
+                        alt=""
+                        className="absolute inset-0 h-full w-full object-contain"
+                        draggable={false}
+                      />
+                      <img
+                        src={archerBowUrl}
+                        alt=""
+                        className="absolute inset-0 h-full w-full object-contain"
+                        draggable={false}
+                      />
+                    </>
+                  ) : (
+                    <img
+                      src={roArcherPreviewUrl}
+                      alt=""
+                      className="absolute inset-0 h-full w-full object-contain [image-rendering:pixelated]"
+                      draggable={false}
+                    />
+                  )}
+                </span>
+                <span className="mt-0.5 text-sm font-black">
+                  {selected ? "✓ " : ""}{name}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
   }
 
   function startChapter(ch: number) {
@@ -645,7 +733,7 @@ export function App() {
         updateVisual(dt, false);
       }
       const canvas = canvasRef.current;
-      if (canvas) drawScene(canvas, engine(), viewRef.current, now);
+      if (canvas) drawScene(canvas, engine(), viewRef.current, now, saveRef.current.archerSkin);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
@@ -771,6 +859,7 @@ export function App() {
     commitSave({
       version: 2, stars: 0, talent: 0, endless: 0, highestUnlocked: 1,
       selectedChapter: 1, sound: saveRef.current.sound, music: saveRef.current.music,
+      archerSkin: saveRef.current.archerSkin,
       stats: { wins: 0, fails: 0, kills: 0, plays: 0 }, updatedAt: Date.now(),
     });
     setConfirmReset(false);
@@ -1098,9 +1187,10 @@ export function App() {
               音效：{save.sound ? "開 🔊" : "關 🔇"}
             </button>
           </div>
+          <div className="mt-4">{archerSkinPicker()}</div>
           <button
             type="button"
-            className="mt-2 w-full rounded-2xl bg-yellow-400 py-3 font-black text-amber-900 active:scale-[0.98]"
+            className="mt-4 w-full rounded-2xl bg-yellow-400 py-3 font-black text-amber-900 active:scale-[0.98]"
             onClick={() => void copyExport()}
           >
             匯出存檔碼（複製）
@@ -1290,6 +1380,9 @@ export function App() {
             : " · 已通關，重打不發星星"}
         </div>
 
+        <div className="mt-3">{archerSkinPicker()}</div>
+        {notice && <div className="mt-1.5 text-center text-sm font-bold text-yellow-200">{notice}</div>}
+
         <div className="mt-4 flex items-stretch justify-center gap-2">
           <button
             type="button"
@@ -1354,6 +1447,7 @@ function drawScene(
   e: Engine,
   view: { scale: number; ox: number; oy: number },
   now: number,
+  skin: ArcherSkin,
 ) {
   const rect = canvas.getBoundingClientRect();
   if (rect.width === 0 || rect.height === 0) return;
@@ -1493,7 +1587,7 @@ function drawScene(
       ? Math.min(1, Math.max(0, 1 - e.fireTimer * e.stats.fireRate))
       : null;
   for (const member of memberPositions(e.stats.members, e.heroX)) {
-    drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time, volleyPhase, e.stats.arrowsPerMember);
+    drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time, volleyPhase, e.stats.arrowsPerMember, skin);
   }
   drawPlaque(ctx, e);
 
@@ -1786,6 +1880,68 @@ function drawHead(
 }
 
 /**
+ * The RO female archer (back view), frame-animated from the RO sprite
+ * sheet: the 9-frame bow attack is locked to the volley rhythm so the
+ * release frames land on the instant a volley fires (phase 0), then she
+ * recovers, raises the bow and draws to full aim before the next shot.
+ * Idle (paused / finished) cycles the standby-bow frames. Feet stay
+ * planted at y + 34 like the elf archer; the arrows in flight stay the
+ * glowing cyan ones either way.
+ */
+function drawRoArcher(
+  ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean,
+  now: number, phase: number | null,
+) {
+  const h = hero ? 82 : 70;
+  const w = (h * RO_CELL_W) / RO_CELL_H;
+  const feetY = y + 34;
+  let cell: number;
+  let draw = 0; // 0 = just released, 1 = full draw, for the charge glow
+  if (phase !== null) {
+    // Release frames are 6-8, raise/draw 0-2, full aim 3-5: start the
+    // cycle at frame 6 so phase 0 (volley fired) matches the sprite.
+    cell = (6 + Math.floor(phase * 9)) % 9;
+    const t = Math.min(1, Math.max(0, (phase - 0.3) / 0.55));
+    draw = t * t * (3 - 2 * t);
+  } else {
+    const step = Math.floor(now / 420 + x) % 4;
+    cell = 9 + (step === 3 ? 1 : step);
+  }
+  const bob = phase === null ? Math.sin(now / 420 + x) * 1.1 : 0;
+
+  ctx.save();
+  ctx.translate(x, feetY + bob);
+  ctx.fillStyle = "rgba(0,0,0,0.22)";
+  ctx.beginPath();
+  ctx.ellipse(0, 2 - bob, w * 0.32, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // charge glow at the bow (right hand) while she draws
+  if (draw > 0.03) {
+    const gx = w * 0.34;
+    const gy = -h * 0.52;
+    const glow = ctx.createRadialGradient(gx, gy, 2, gx, gy, w * 0.55);
+    glow.addColorStop(0, `rgba(165,243,252,${0.45 * draw})`);
+    glow.addColorStop(1, "rgba(165,243,252,0)");
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(gx, gy, w * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(
+    roArcherImg,
+    cell * RO_CELL_W, 0, RO_CELL_W, RO_CELL_H,
+    -w * RO_ORIGIN_X, -h * RO_ORIGIN_Y, w, h,
+  );
+  ctx.restore();
+}
+
+/**
  * The elf archer from the reference art, animated procedurally around the
  * volley rhythm (one cycle per shot, ~0.267s): after a release the bow
  * kicks down and the body springs back, then the string is drawn down
@@ -1799,7 +1955,12 @@ function drawHead(
 function drawArcher(
   ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean,
   now: number, time: number, phase: number | null, arrowsPerMember: number,
+  skin: ArcherSkin,
 ) {
+  if (skin === "ro" && spriteReady(roArcherImg)) {
+    drawRoArcher(ctx, x, y, hero, now, phase);
+    return;
+  }
   if (!spriteReady(archerBodyImg) || !spriteReady(archerBowImg)) {
     drawArcherVector(ctx, x, y, hero, now, time);
     return;
