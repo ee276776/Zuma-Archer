@@ -26,6 +26,7 @@ import {
   type TeamStats,
 } from "./game";
 import { gameAudio } from "./audio";
+import { archerBodyUrl, archerBowUrl, arrowUrl } from "./sprites";
 
 /** Standalone (GitHub Pages) replacement for the Muse shell's top scrim:
  *  just reserves the device safe-area inset at the top of each screen. */
@@ -38,6 +39,25 @@ function SafeAreaTopScrim() {
     />
   );
 }
+
+// Archer sprite cut from the player's reference art (blonde elf archer seen
+// from behind, green leaf skirt, brown bow overhead) with the white
+// background and the baked-in arrows removed. Body and bow are separate
+// layers of the same 328x356 frame so the bow can flex and the string can
+// be drawn dynamically for the draw/release animation; the glowing cyan
+// arrow is cut from the same art. Until the images load, the old vector
+// archer/arrow drawing is used as a fallback.
+function loadSprite(url: string): HTMLImageElement {
+  const img = new Image();
+  img.src = url;
+  return img;
+}
+const archerBodyImg = loadSprite(archerBodyUrl);
+const archerBowImg = loadSprite(archerBowUrl);
+const arrowImg = loadSprite(arrowUrl);
+const spriteReady = (img: HTMLImageElement): boolean => img.complete && img.naturalWidth > 0;
+/** Sprite frame aspect (height / width) shared by the body and bow layers. */
+const ARCHER_ASPECT = 356 / 328;
 
 type Screen = "home" | "battle" | "talent" | "save";
 type Phase = "idle" | "playing" | "paused" | "finished";
@@ -1431,30 +1451,49 @@ function drawScene(
     drawGateOrb(ctx, orb.x, orb.y, orb.value, now, orb.value, 17);
   }
 
-  // arrows: cyan streaks
+  // arrows: glowing cyan arrows cut from the reference art (normal
+  // composite so the cyan stays cyan on the bright road), with a short
+  // fading trail under each tail.
   for (const arrow of e.arrows) {
-    const grad = ctx.createLinearGradient(arrow.x, arrow.y + 30, arrow.x, arrow.y - 8);
+    const grad = ctx.createLinearGradient(arrow.x, arrow.y + 52, arrow.x, arrow.y + 16);
     grad.addColorStop(0, "rgba(103,232,249,0)");
-    grad.addColorStop(1, "rgba(165,243,252,0.95)");
+    grad.addColorStop(1, "rgba(103,232,249,0.35)");
     ctx.strokeStyle = grad;
-    ctx.lineWidth = 4.5;
+    ctx.lineWidth = 3.5;
     ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(arrow.x, arrow.y + 30);
-    ctx.lineTo(arrow.x, arrow.y - 6);
+    ctx.moveTo(arrow.x, arrow.y + 52);
+    ctx.lineTo(arrow.x, arrow.y + 18);
     ctx.stroke();
-    ctx.fillStyle = "#ecfeff";
-    ctx.beginPath();
-    ctx.moveTo(arrow.x, arrow.y - 13);
-    ctx.lineTo(arrow.x - 4, arrow.y - 3);
-    ctx.lineTo(arrow.x + 4, arrow.y - 3);
-    ctx.closePath();
-    ctx.fill();
+    if (spriteReady(arrowImg)) {
+      const h = 54;
+      const w = (h * arrowImg.naturalWidth) / arrowImg.naturalHeight;
+      ctx.drawImage(arrowImg, arrow.x - w / 2, arrow.y - 14, w, h);
+    } else {
+      ctx.fillStyle = "#a5f3fc";
+      ctx.beginPath();
+      ctx.moveTo(arrow.x, arrow.y - 13);
+      ctx.lineTo(arrow.x - 4, arrow.y - 3);
+      ctx.lineTo(arrow.x + 4, arrow.y - 3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = "rgba(165,243,252,0.95)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(arrow.x, arrow.y - 3);
+      ctx.lineTo(arrow.x, arrow.y + 26);
+      ctx.stroke();
+    }
   }
 
-  // archers + bonus plaque
+  // archers + bonus plaque. The draw animation is locked to the volley
+  // rhythm: phase 0 is the instant a volley is released, phase 1 the next.
+  const volleyPhase =
+    e.phase === "playing"
+      ? Math.min(1, Math.max(0, 1 - e.fireTimer * e.stats.fireRate))
+      : null;
   for (const member of memberPositions(e.stats.members, e.heroX)) {
-    drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time);
+    drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time, volleyPhase, e.stats.arrowsPerMember);
   }
   drawPlaque(ctx, e);
 
@@ -1746,7 +1785,116 @@ function drawHead(
   ctx.restore();
 }
 
+/**
+ * The elf archer from the reference art, animated procedurally around the
+ * volley rhythm (one cycle per shot, ~0.267s): after a release the bow
+ * kicks down and the body springs back, then the string is drawn down
+ * toward her head with a glowing arrow nocked and charge light building
+ * at the bow, trembling at full draw until the next release. The single
+ * source image has no separate arm frames, so the draw is sold with the
+ * bow layer flexing/raising, the dynamic string, the nocked arrow and
+ * the body squash instead. `phase` is null when not fighting (idle bob,
+ * string at rest). Feet stay planted at y + 34 like the old archer.
+ */
 function drawArcher(
+  ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean,
+  now: number, time: number, phase: number | null, arrowsPerMember: number,
+) {
+  if (!spriteReady(archerBodyImg) || !spriteReady(archerBowImg)) {
+    drawArcherVector(ctx, x, y, hero, now, time);
+    return;
+  }
+  const w = hero ? 66 : 56;
+  const h = w * ARCHER_ASPECT;
+  const feetY = y + 34;
+
+  let draw = 0; // 0 = string at rest, 1 = full draw
+  let recoil = 0; // release kick, decays after each volley
+  if (phase !== null) {
+    const t = Math.min(1, Math.max(0, (phase - 0.14) / 0.68));
+    draw = t * t * (3 - 2 * t); // smoothstep pull
+    if (phase > 0.82) draw += Math.sin(now / 28 + x) * 0.012; // full-draw tremble
+    recoil = Math.exp(-phase * 7);
+  }
+  const bob = phase === null ? Math.sin(now / 320 + x) * 1.4 : Math.sin(now / 180 + x) * 0.5;
+  const sway = Math.sin(now / 620 + x * 0.7) * 0.012 - draw * 0.014;
+  const squashY = 1 - draw * 0.032 + recoil * 0.034;
+  const bowLift = -draw * 3.2 + recoil * 2.6;
+  const bowFlexX = 1 - draw * 0.035 + recoil * 0.012;
+  const nockDrop = draw * h * 0.185 - recoil * 1.5;
+
+  ctx.save();
+  ctx.translate(x, feetY + bob);
+  ctx.rotate(sway);
+  // ground shadow (the art's own shadow was cut away)
+  ctx.fillStyle = "rgba(0,0,0,0.22)";
+  ctx.beginPath();
+  ctx.ellipse(0, 2 - bob, w * 0.3, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // body, squashing around the feet as she draws
+  ctx.save();
+  ctx.scale(1 + draw * 0.012, squashY);
+  ctx.drawImage(archerBodyImg, -w / 2, -h, w, h);
+  ctx.restore();
+
+  // geometry inside the sprite frame (fractions measured on the art):
+  // bow tips, and the string's rest point at the bow's centre band.
+  const tipY = -h + h * 0.25 + bowLift;
+  const tipLX = (-w / 2 + w * 0.098) * bowFlexX;
+  const tipRX = (-w / 2 + w * 0.905) * bowFlexX;
+  const nockX = 0;
+  const nockY = -h + h * 0.138 + bowLift + nockDrop;
+
+  // charge glow at the bow while drawing
+  if (draw > 0.03) {
+    const glow = ctx.createRadialGradient(0, nockY - h * 0.04, 2, 0, nockY - h * 0.04, w * 0.42);
+    glow.addColorStop(0, `rgba(165,243,252,${0.5 * draw})`);
+    glow.addColorStop(1, "rgba(165,243,252,0)");
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, nockY - h * 0.04, w * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // bowstring: tips to the pulled nock point
+  ctx.strokeStyle = "rgba(255,255,255,0.92)";
+  ctx.lineWidth = 1.4;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(tipLX, tipY);
+  ctx.lineTo(nockX, nockY);
+  ctx.lineTo(tipRX, tipY);
+  ctx.stroke();
+
+  // nocked glowing arrows, pulled down with the string, gone on release
+  if (phase !== null && draw > 0.04 && spriteReady(arrowImg)) {
+    const ah = h * 0.54;
+    const aw = (ah * arrowImg.naturalWidth) / arrowImg.naturalHeight;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, draw * 2.4);
+    for (let i = 0; i < arrowsPerMember; i += 1) {
+      const offset = (i - (arrowsPerMember - 1) / 2) * 15;
+      ctx.drawImage(arrowImg, offset - aw / 2, nockY + 3 - ah, aw, ah);
+    }
+    ctx.restore();
+  }
+
+  // bow layer on top, flexing as the string pulls
+  ctx.save();
+  ctx.translate(0, bowLift);
+  ctx.scale(bowFlexX, 1);
+  ctx.drawImage(archerBowImg, -w / 2, -h, w, h);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+/** Original hand-drawn archer, kept only as a pre-load fallback. */
+function drawArcherVector(
   ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean, now: number, time: number,
 ) {
   const bob = Math.sin(now / 180 + x) * 1.6;
