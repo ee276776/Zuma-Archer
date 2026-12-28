@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
+  ELEMENT_EVERY_VOLLEYS,
+  ELEMENT_INFO,
+  ELEMENT_UNLOCK_TALENT,
+  EXPLOSION_RADIUS,
+  EXPLOSION_SPLASH_MULT,
   FAIL_S,
+  FREEZE_IMMUNE_SECONDS,
+  FREEZE_SECONDS,
+  LIGHTNING_MULT,
   HEAD_COLORS,
   HEAD_START_S,
   RETREAT_GAP,
@@ -23,6 +31,7 @@ import {
   pointAt,
   runRng,
   type ArcherSkin,
+  type ElementKind,
   type SaveData,
   type TeamStats,
 } from "./game";
@@ -112,6 +121,14 @@ interface SectionEl {
   s: number; flash: number; dead: boolean;
   /** Distance this section still has to slide back after a break. */
   retreatLeft: number;
+  /** Steel section: normal arrows are blocked (no damage, no piercing
+   *  through); only the elemental arrow hurts it, except while frozen. */
+  steel: boolean;
+  /** Engine time until which this section is frozen in place, blocking
+   *  the sections behind it. 0 = not frozen. */
+  frozenUntil: number;
+  /** Engine time until which this section cannot be frozen again. */
+  freezeImmuneUntil: number;
 }
 interface GateEl {
   id: number;
@@ -132,7 +149,19 @@ interface Snake {
 interface FallingGate {
   x: number; y: number; vy: number; value: number; life: number;
 }
-interface Arrow { x: number; y: number; pierceLeft: number; hit: Set<string>; dead: boolean }
+interface Arrow {
+  x: number; y: number; pierceLeft: number; hit: Set<string>; dead: boolean;
+  /** Elemental arrow kind, or null for a normal arrow. Elemental arrows
+   *  fire alongside the normal volley every 5th volley and never pierce:
+   *  they only affect the section they hit plus their element's area. */
+  element: ElementKind | null;
+}
+/** Short-lived elemental visual: explosion ring, lightning bolts, ice ring. */
+interface VisualEffect {
+  kind: ElementKind; x: number; y: number; life: number; maxLife: number;
+  /** Lightning bolt end points (section centres) for the lightning kind. */
+  bolts: Array<{ x: number; y: number }>;
+}
 interface Particle {
   x: number; y: number; vx: number; vy: number; life: number; maxLife: number;
   color: string; r: number;
@@ -142,14 +171,24 @@ interface Floater {
 }
 interface Engine {
   phase: Phase; chapter: number; stats: TeamStats; snakes: Snake[]; arrows: Arrow[];
-  particles: Particle[]; floaters: Floater[];
+  particles: Particle[]; floaters: Floater[]; effects: VisualEffect[];
   fallingGates: FallingGate[];
   heroX: number; heroTargetX: number;
   bonus: number; plaquePulse: number; time: number; fireTimer: number;
+  /** Volleys fired this run; every 5th also fires the elemental arrow. */
+  volleyCount: number;
+  /** Throttle for the steel "blocked" floater so volleys do not spam it. */
+  clangFloaterAt: number;
   totalHp: number; dealtHp: number; sectionsKilled: number; sectionsTotal: number;
   gatesTaken: number; hudTimer: number;
 }
-interface Hud { progress: number; bonus: number; attack: number; sectionsKilled: number; sectionsTotal: number }
+interface Hud {
+  progress: number; bonus: number; attack: number;
+  sectionsKilled: number; sectionsTotal: number;
+  element: ElementKind | null;
+  /** Normal volleys already fired toward the next elemental arrow (0-4). */
+  elementCharge: number;
+}
 interface RunResult {
   win: boolean; chapter: number; stars: number; base: number; firstClear: number;
   milestone: number; isFirstClear: boolean;
@@ -159,9 +198,10 @@ interface RunResult {
 function makeEngine(): Engine {
   return {
     phase: "idle", chapter: 1, stats: computeStats(0, 0), snakes: [], arrows: [],
-    particles: [], floaters: [], fallingGates: [],
+    particles: [], floaters: [], effects: [], fallingGates: [],
     heroX: WORLD_W / 2, heroTargetX: WORLD_W / 2,
-    bonus: 0, plaquePulse: 0, time: 0, fireTimer: 0, totalHp: 1, dealtHp: 0,
+    bonus: 0, plaquePulse: 0, time: 0, fireTimer: 0, volleyCount: 0,
+    clangFloaterAt: -10, totalHp: 1, dealtHp: 0,
     sectionsKilled: 0, sectionsTotal: 0, gatesTaken: 0, hudTimer: 0,
   };
 }
@@ -225,13 +265,18 @@ export function App() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [speed, setSpeed] = useState<1 | 2>(1);
   const [result, setResult] = useState<RunResult | null>(null);
-  const [hud, setHud] = useState<Hud>({ progress: 0, bonus: 0, attack: 1, sectionsKilled: 0, sectionsTotal: 0 });
+  const [hud, setHud] = useState<Hud>({
+    progress: 0, bonus: 0, attack: 1, sectionsKilled: 0, sectionsTotal: 0,
+    element: null, elementCharge: 0,
+  });
   const [notice, setNotice] = useState("");
   const [saveOk, setSaveOk] = useState(true);
   const [confirmReset, setConfirmReset] = useState(false);
   const [exportCode, setExportCode] = useState("");
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState("");
+  const [showElementChoice, setShowElementChoice] = useState(false);
+  const [pendingChapter, setPendingChapter] = useState<number | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<Engine | null>(null);
@@ -244,7 +289,8 @@ export function App() {
   const keysRef = useRef<Set<string>>(new Set());
   const nextTalentRef = useRef<HTMLDivElement | null>(null);
 
-  const stats = computeStats(save.talent, save.endless);
+  const stats = computeStats(save.talent, save.endless, save.element);
+  const elementUnlocked = save.talent >= ELEMENT_UNLOCK_TALENT;
   const chapter = save.selectedChapter;
   const info = chapterInfo(chapter);
 
@@ -276,6 +322,8 @@ export function App() {
       attack: Math.max(1, e.stats.attack + e.bonus),
       sectionsKilled: e.sectionsKilled,
       sectionsTotal: e.sectionsTotal,
+      element: e.stats.element,
+      elementCharge: e.volleyCount % ELEMENT_EVERY_VOLLEYS,
     });
   }
   function vibrate(pattern: number | number[]) {
@@ -326,7 +374,7 @@ export function App() {
                 }`}
                 onClick={() => chooseArcherSkin(skin)}
               >
-                <span className="relative block h-16 w-16">
+                <span className="relative block h-11 w-11">
                   {skin === "elf" ? (
                     <>
                       <img
@@ -362,7 +410,137 @@ export function App() {
     );
   }
 
+  function chooseElement(kind: ElementKind) {
+    const wasUnchosen = !saveRef.current.element;
+    commitSave({ ...saveRef.current, element: kind });
+    gameAudio.unlock();
+    gameAudio.elementShoot(kind);
+    vibrate(30);
+    setNotice(
+      wasUnchosen
+        ? `已選擇${ELEMENT_INFO[kind].name}！鋼鐵蛇也會開始出沒：普通箭打不動它，要靠元素箭。`
+        : `元素箭切換為${ELEMENT_INFO[kind].name}（同時只能裝一種）`,
+    );
+    setShowElementChoice(false);
+    const pending = pendingChapter;
+    setPendingChapter(null);
+    if (pending !== null) startChapter(pending);
+  }
+
+  /** Elemental arrow picker (1 of 3), shared by home / talent / settings.
+   *  Before the unlock level it shows what is coming; after it, the player
+   *  picks one and can switch later, but only one is ever active. */
+  function elementPicker() {
+    if (!elementUnlocked) {
+      return (
+        <div className="rounded-2xl bg-black/20 px-3 py-2.5 text-center">
+          <div className="text-sm font-black tracking-widest">
+            🔒 元素箭（天賦等級 {ELEMENT_UNLOCK_TALENT} 解鎖）
+          </div>
+          <div className="mt-0.5 text-xs font-bold text-sky-100">
+            解鎖後爆炸箭／閃電箭／冰凍箭 3 擇 1，每 5 輪射擊額外射出；同時會出現普通箭打不動的鋼鐵蛇
+          </div>
+        </div>
+      );
+    }
+    const kinds: ElementKind[] = ["explosion", "lightning", "freeze"];
+    return (
+      <div>
+        <div className="text-center text-sm font-black tracking-widest">
+          元素箭（3 擇 1，每 5 輪射擊額外射出，不吃穿透）
+        </div>
+        <div className="mt-1.5 flex justify-center gap-2" role="group" aria-label="元素箭">
+          {kinds.map((kind) => {
+            const info = ELEMENT_INFO[kind];
+            const selected = save.element === kind;
+            return (
+              <button
+                key={kind}
+                type="button"
+                aria-label={`元素箭：${info.name}，${info.desc}`}
+                aria-pressed={selected}
+                className={`flex w-32 flex-col items-center rounded-2xl border-2 px-2 pt-2 pb-2 active:scale-[0.97] ${
+                  selected
+                    ? "border-yellow-300 bg-yellow-400/25 shadow-lg"
+                    : "border-white/25 bg-black/20"
+                }`}
+                onClick={() => chooseElement(kind)}
+              >
+                <span className="text-2xl leading-none" aria-hidden>{info.icon}</span>
+                <span className="mt-1 text-sm font-black">
+                  {selected ? "✓ " : ""}{info.name}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="mt-1.5 text-center text-xs font-bold text-sky-100">
+          {save.element
+            ? `${ELEMENT_INFO[save.element].desc}。鋼鐵蛇普通箭格擋、穿不過去，元素箭才能打（冰凍時普通箭可傷）。`
+            : "還沒選元素箭：選一種才能開打，鋼鐵蛇普通箭打不動，要靠元素箭。"}
+        </div>
+      </div>
+    );
+  }
+
+  /** Full-screen 1-of-3 choice shown on unlock / when starting unchosen. */
+  function elementChoiceModal() {
+    if (!showElementChoice) return null;
+    const kinds: ElementKind[] = ["explosion", "lightning", "freeze"];
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-5">
+        <div className="w-full max-w-sm rounded-3xl bg-[#14532d] p-5 shadow-2xl">
+          <div className="text-center text-2xl font-black">解鎖元素箭！</div>
+          <p className="mt-1 text-center text-sm text-lime-200">
+            3 擇 1（之後可在主畫面切換，同時只能裝一種）。
+            每 4 輪普通射擊後，第 5 輪會額外射出元素箭，普通箭照常連射；
+            元素箭不吃穿透，只打命中的蛇段與它的影響範圍。
+            同時鋼鐵蛇開始出沒：普通箭會被它格擋、穿不過去，必須用元素箭打倒，
+            不過它的血量比較少。
+          </p>
+          <div className="mt-4 space-y-2">
+            {kinds.map((kind) => {
+              const info = ELEMENT_INFO[kind];
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  aria-label={`選擇${info.name}：${info.desc}`}
+                  className="flex w-full items-center gap-3 rounded-2xl bg-white/12 px-4 py-3 text-left active:scale-[0.98]"
+                  onClick={() => chooseElement(kind)}
+                >
+                  <span className="text-3xl leading-none" aria-hidden>{info.icon}</span>
+                  <span>
+                    <span className="block font-black">{info.name}</span>
+                    <span className="block text-xs font-bold text-lime-100">{info.desc}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {pendingChapter === null && (
+            <button
+              type="button"
+              className="mt-3 w-full rounded-2xl bg-white/15 py-2.5 font-bold active:scale-[0.98]"
+              onClick={() => setShowElementChoice(false)}
+            >
+              稍後再選
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   function startChapter(ch: number) {
+    // Past the unlock level steel sections appear, and only the elemental
+    // arrow can hurt them: make the player pick one first instead of
+    // sending them into an unwinnable chapter.
+    if (saveRef.current.talent >= ELEMENT_UNLOCK_TALENT && !saveRef.current.element) {
+      setPendingChapter(ch);
+      setShowElementChoice(true);
+      return;
+    }
     const e = engine();
     const ci = chapterInfo(ch);
     // Every attempt re-rolls the layout: HP thickness per section and the
@@ -371,7 +549,10 @@ export function App() {
     // HP climbs toward the tail in step with the attack expected from
     // dropped + balls, so the back of the snake no longer melts.
     const rng = runRng();
-    const layout = buildChapterLayout(ch, rng);
+    const steelEnabled =
+      saveRef.current.talent >= ELEMENT_UNLOCK_TALENT && !!saveRef.current.element;
+    const layout = buildChapterLayout(ch, rng, steelEnabled);
+    const steelSet = new Set(layout.steelIndices);
     // One snake, one chain at the start: every section (including the
     // last few at the tail) is generated back-to-back at exact ball
     // spacing, no gaps. +- balls are mounted on a section's body; they
@@ -389,6 +570,7 @@ export function App() {
       elements.push({
         kind: "section", id: nextId++, colorIdx, hp, hpMax: hp, balls,
         s: cursor, flash: 0, dead: false, retreatLeft: 0,
+        steel: steelSet.has(i), frozenUntil: 0, freezeImmuneUntil: 0,
       });
       cursor -= balls * SPACING;
       colorIdx = (colorIdx + 1 + Math.floor(rng() * 2)) % 3;
@@ -412,12 +594,15 @@ export function App() {
       id: 0, speed: ci.speed, headColor: 0, elements, gates,
     }];
     e.chapter = ch;
-    e.stats = computeStats(saveRef.current.talent, saveRef.current.endless);
+    e.stats = computeStats(
+      saveRef.current.talent, saveRef.current.endless, saveRef.current.element,
+    );
     e.snakes = snakes;
-    e.arrows = []; e.particles = []; e.floaters = [];
+    e.arrows = []; e.particles = []; e.floaters = []; e.effects = [];
     e.fallingGates = [];
     e.heroX = WORLD_W / 2; e.heroTargetX = WORLD_W / 2;
     e.bonus = 0; e.plaquePulse = 0; e.time = 0; e.fireTimer = 0.25;
+    e.volleyCount = 0; e.clangFloaterAt = -10;
     e.totalHp = totalHp; e.dealtHp = 0;
     e.sectionsKilled = 0; e.sectionsTotal = sectionsTotal; e.gatesTaken = 0;
     setResult(null);
@@ -501,7 +686,9 @@ export function App() {
   /** A destroyed section bursts where it stands: the body balls shatter
    *  into particles and never drop. Only +- gate orbs drop. */
   function burstSection(section: SectionEl) {
-    const color = SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
+    const color = section.steel
+      ? { body: "#cbd5e1", dark: "#64748b", light: "#f1f5f9" }
+      : SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
     for (let i = 0; i < section.balls; i += 1) {
       const s = section.s - i * SPACING;
       if (s < 0 || s > PATH_LENGTH) continue;
@@ -524,16 +711,25 @@ export function App() {
     gameAudio.gateDrop(gate.value > 0);
   }
 
-  function applyDamage(target: Target, damage: number) {
+  function applyDamage(
+    target: Target,
+    damage: number,
+    opts: { floaterColor?: string; silent?: boolean; floaterSize?: number } = {},
+  ) {
     const e = engine();
-    gameAudio.hit();
+    if (!opts.silent) gameAudio.hit();
     const { section } = target;
     const dealt = Math.min(section.hp, damage);
     section.hp -= damage;
     section.flash = 1;
     e.dealtHp += dealt;
-    floater(target.x, target.y - 14, String(damage), "#b6ff5e", 16);
-    const color = SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
+    floater(
+      target.x, target.y - 14, String(damage),
+      opts.floaterColor ?? "#b6ff5e", opts.floaterSize ?? 16,
+    );
+    const color = section.steel
+      ? { body: "#cbd5e1" }
+      : SECTION_COLORS[section.colorIdx] ?? SECTION_COLORS[0];
     burst(target.x, target.y, color?.body ?? "#fff", 3, 70);
     if (section.hp <= 0 && !section.dead) {
       section.dead = true;
@@ -556,6 +752,141 @@ export function App() {
         sn.elements.every((el) => el.dead));
       if (allDead) finishRun(true);
     }
+  }
+
+  /** Centre point of a section's on-road body, for area effects. */
+  function sectionCentre(section: SectionEl): { x: number; y: number } | null {
+    const midS = section.s - ((section.balls - 1) / 2) * SPACING;
+    if (midS < -BALL_R || midS > PATH_LENGTH + BALL_R) return null;
+    const pos = pointAt(Math.max(0, Math.min(PATH_LENGTH, midS)));
+    return { x: pos.x, y: pos.y };
+  }
+
+  /** True while any ball of the section is on the road (on the field). */
+  function sectionOnField(section: SectionEl): boolean {
+    return section.s >= 0 && section.s - (section.balls - 1) * SPACING <= PATH_LENGTH;
+  }
+
+  /**
+   * The elemental arrow lands. It never pierces: only the section it hit
+   * plus its element's area is affected. Normal arrows in the same volley
+   * are unaffected and keep their own pierce behaviour.
+   * - explosion: 3x3-grid splash around the impact; sections further left
+   *   or right than EXPLOSION_RADIUS take nothing.
+   * - lightning: every on-field section is zapped for less per target.
+   * - freeze: the hit section freezes for 1s and blocks the queue behind
+   *   it; a frozen steel section can be hurt by normal arrows. A section
+   *   is freeze-immune for a few seconds after thawing so the snake can
+   *   never be locked in place permanently.
+   * Steel sections take elemental damage normally.
+   */
+  function applyElementalHit(target: Target, damage: number, kind: ElementKind) {
+    const e = engine();
+    const info = ELEMENT_INFO[kind];
+    if (kind === "explosion") {
+      gameAudio.explosion();
+      vibrate(35);
+      e.effects.push({
+        kind, x: target.x, y: target.y, life: 0, maxLife: 0.38, bolts: [],
+      });
+      burst(target.x, target.y, "#ff7a1a", 22, 190);
+      burst(target.x, target.y, "#ffd23e", 14, 130);
+      floater(target.x, target.y - 34, "💥 爆炸！", info.color, 20);
+      applyDamage(target, damage, { floaterColor: info.color, silent: true });
+      const splash = Math.max(1, Math.round(damage * EXPLOSION_SPLASH_MULT));
+      for (const snake of e.snakes) {
+        for (const section of snake.elements) {
+          if (section.dead || section === target.section) continue;
+          // 3x3 grid: any ball within the radius of the impact point.
+          let inRange = false;
+          for (let i = 0; i < section.balls && !inRange; i += 1) {
+            const s = section.s - i * SPACING;
+            if (s < 0 || s > PATH_LENGTH) continue;
+            const pos = pointAt(s);
+            if (Math.hypot(pos.x - target.x, pos.y - target.y) <= EXPLOSION_RADIUS) {
+              inRange = true;
+            }
+          }
+          if (!inRange) continue;
+          const centre = sectionCentre(section);
+          if (!centre) continue;
+          applyDamage(
+            { snake, section, x: centre.x, y: centre.y }, splash,
+            { floaterColor: info.color, silent: true, floaterSize: 15 },
+          );
+          if (e.phase !== "playing") return;
+        }
+      }
+      return;
+    }
+    if (kind === "lightning") {
+      gameAudio.lightning();
+      vibrate(25);
+      const bolts: Array<{ x: number; y: number }> = [];
+      const victims: Target[] = [];
+      for (const snake of e.snakes) {
+        for (const section of snake.elements) {
+          if (section.dead || section === target.section) continue;
+          if (!sectionOnField(section)) continue;
+          const centre = sectionCentre(section);
+          if (!centre) continue;
+          bolts.push(centre);
+          victims.push({ snake, section, x: centre.x, y: centre.y });
+        }
+      }
+      e.effects.push({
+        kind, x: target.x, y: target.y, life: 0, maxLife: 0.32, bolts,
+      });
+      burst(target.x, target.y, info.color, 16, 150);
+      floater(target.x, target.y - 34, "⚡ 閃電！", info.color, 20);
+      applyDamage(target, damage, { floaterColor: info.color, silent: true });
+      const zap = Math.max(1, Math.round(damage * LIGHTNING_MULT));
+      for (const victim of victims) {
+        if (victim.section.dead) continue;
+        applyDamage(victim, zap, {
+          floaterColor: info.color, silent: true, floaterSize: 14,
+        });
+        if (e.phase !== "playing") return;
+      }
+      return;
+    }
+    // freeze
+    gameAudio.freeze();
+    vibrate(20);
+    e.effects.push({
+      kind, x: target.x, y: target.y, life: 0, maxLife: 0.4, bolts: [],
+    });
+    burst(target.x, target.y, "#a5f3fc", 18, 120);
+    const section = target.section;
+    applyDamage(target, damage, { floaterColor: info.color, silent: true });
+    if (section.dead || e.phase !== "playing") return;
+    if (e.time >= section.freezeImmuneUntil) {
+      section.frozenUntil = e.time + FREEZE_SECONDS;
+      section.freezeImmuneUntil = section.frozenUntil + FREEZE_IMMUNE_SECONDS;
+      floater(
+        target.x, target.y - 34,
+        section.steel ? "❄️ 鋼鐵蛇凍住了，普通箭可打！" : "❄️ 冰凍 1 秒！",
+        info.color, section.steel ? 17 : 20,
+      );
+    } else {
+      floater(target.x, target.y - 34, "冰凍免疫中", "#cbd5e1", 14);
+    }
+  }
+
+  /** A normal arrow clangs off a steel section: no damage, and the arrow
+   *  stops there even if it had pierce left. Frozen steel is vulnerable. */
+  function steelBlocks(target: Target): boolean {
+    const e = engine();
+    const { section } = target;
+    if (!section.steel) return false;
+    if (e.time < section.frozenUntil) return false;
+    gameAudio.steelClang();
+    burst(target.x, target.y, "#e2e8f0", 4, 90);
+    if (e.time - e.clangFloaterAt > 0.7) {
+      e.clangFloaterAt = e.time;
+      floater(target.x, target.y - 26, "🛡 格擋！要用元素箭", "#e2e8f0", 15);
+    }
+    return true;
   }
 
   /** Particles, floaters and dropping +- gate orbs. Runs while playing
@@ -601,6 +932,8 @@ export function App() {
     }
     e.fallingGates = keptGates;
 
+    for (const fx of e.effects) fx.life += dt;
+    e.effects = e.effects.filter((fx) => fx.life < fx.maxLife);
     for (const p of e.particles) {
       p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
     }
@@ -621,17 +954,35 @@ export function App() {
 
     for (const snake of e.snakes) {
       const alive = aliveElements(snake);
-      for (const el of alive) {
-        el.s += snake.speed * dt;
+      // Movement is computed front to back so a frozen section blocks the
+      // queue behind it: a section may not close the gap to the section
+      // ahead below zero, so sections behind a frozen one pile up and
+      // stop, while sections ahead of it keep advancing.
+      const moves: number[] = [];
+      for (let i = 0; i < alive.length; i += 1) {
+        const el = alive[i];
+        if (!el) { moves.push(0); continue; }
+        el.flash = Math.max(0, el.flash - dt * 7);
+        if (e.time < el.frozenUntil) {
+          moves.push(0); // frozen solid: no advance, no retreat
+          continue;
+        }
+        let move = snake.speed * dt;
         // Slide back after a break: net motion is backward on screen
         // until the gap to the part behind is down to RETREAT_GAP.
         if (el.retreatLeft > 0) {
           const step = Math.min(el.retreatLeft, RETREAT_SPEED * dt);
-          el.s -= step;
+          move -= step;
           el.retreatLeft -= step;
         }
-        el.flash = Math.max(0, el.flash - dt * 7);
+        const ahead = alive[i - 1];
+        if (ahead) {
+          const maxMove = gapBetween(ahead, el) + (moves[i - 1] ?? 0);
+          if (move > maxMove) move = Math.max(maxMove, move - snake.speed * dt);
+        }
+        moves.push(move);
       }
+      alive.forEach((el, i) => { el.s += moves[i] ?? 0; });
       // Never let a retreating part close past the gap it should keep
       // (e.g. two breaks in quick succession), and never overlap the
       // part behind.
@@ -667,6 +1018,7 @@ export function App() {
     const interval = 1 / e.stats.fireRate;
     while (e.fireTimer <= 0) {
       e.fireTimer += interval;
+      e.volleyCount += 1;
       gameAudio.shoot(e.stats.members * e.stats.arrowsPerMember);
       for (const member of memberPositions(e.stats.members, e.heroX)) {
         for (let i = 0; i < e.stats.arrowsPerMember; i += 1) {
@@ -674,8 +1026,21 @@ export function App() {
           e.arrows.push({
             x: member.x + offset, y: ARCHER_Y - 34,
             pierceLeft: e.stats.pierce, hit: new Set<string>(), dead: false,
+            element: null,
           });
         }
+      }
+      // Every 5th volley (after 4 normal ones) the hero also fires the
+      // elemental arrow. It coexists with the normal arrows and never
+      // pierces, whatever the pierce talent level is.
+      if (e.stats.element && e.volleyCount % ELEMENT_EVERY_VOLLEYS === 0) {
+        gameAudio.elementShoot(e.stats.element);
+        e.arrows.push({
+          x: e.heroX, y: ARCHER_Y - 40,
+          pierceLeft: 0, hit: new Set<string>(), dead: false,
+          element: e.stats.element,
+        });
+        syncHud();
       }
     }
 
@@ -704,10 +1069,23 @@ export function App() {
       }
       if (best) {
         arrow.hit.add(`s${best.section.id}`);
-        applyDamage(best, damage);
-        if (e.phase !== "playing") return;
-        if (arrow.pierceLeft > 0) arrow.pierceLeft -= 1;
-        else arrow.dead = true;
+        if (arrow.element) {
+          // Elemental arrow: no pierce, only the hit section plus its
+          // element's area. It is also the only arrow that can hurt a
+          // steel section that is not frozen.
+          applyElementalHit(best, damage, arrow.element);
+          arrow.dead = true;
+          if (e.phase !== "playing") return;
+        } else if (steelBlocks(best)) {
+          // Steel section: the normal arrow is blocked and stops here,
+          // even with pierce left. Frozen steel does not block.
+          arrow.dead = true;
+        } else {
+          applyDamage(best, damage);
+          if (e.phase !== "playing") return;
+          if (arrow.pierceLeft > 0) arrow.pierceLeft -= 1;
+          else arrow.dead = true;
+        }
       }
     }
     e.arrows = e.arrows.filter((a) => !a.dead);
@@ -824,6 +1202,10 @@ export function App() {
       commitSave({ ...current, stars: current.stars - TALENT_COST, talent: current.talent + 1 });
       const node = TALENTS[current.talent];
       setNotice(`等級 ${current.talent + 1} 解鎖：${node?.name ?? ""}`);
+      if (current.talent + 1 === ELEMENT_UNLOCK_TALENT && !current.element) {
+        setPendingChapter(null);
+        setShowElementChoice(true);
+      }
     } else {
       commitSave({ ...current, stars: current.stars - TALENT_COST, endless: current.endless + 1 });
       setNotice("莉亞的攻擊力 +2（無盡天賦）");
@@ -860,6 +1242,7 @@ export function App() {
       version: 2, stars: 0, talent: 0, endless: 0, highestUnlocked: 1,
       selectedChapter: 1, sound: saveRef.current.sound, music: saveRef.current.music,
       archerSkin: saveRef.current.archerSkin,
+      element: null,
       stats: { wins: 0, fails: 0, kills: 0, plays: 0 }, updatedAt: Date.now(),
     });
     setConfirmReset(false);
@@ -875,6 +1258,7 @@ export function App() {
     return (
       <div className="flex h-dvh flex-col bg-[#4c9a2a] text-white select-none">
         <SafeAreaTopScrim />
+        {elementChoiceModal()}
         <div className="relative flex-1 overflow-hidden">
           <canvas
             ref={canvasRef}
@@ -927,8 +1311,32 @@ export function App() {
             </button>
           </div>
           <div className="pointer-events-none absolute inset-x-0 top-9 text-center text-[11px] font-bold text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.6)]">
-            拖動移動莉亞 · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開
+            {hud.element
+              ? "拖動移動莉亞 · 接綠球躲紅球 · 鋼鐵蛇要用元素箭打"
+              : "拖動移動莉亞 · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開"}
           </div>
+          {hud.element && (
+            <div
+              className="pointer-events-none absolute top-14 left-3 flex items-center gap-1.5 rounded-full bg-black/45 px-2.5 py-1 text-xs font-black"
+              aria-label={`${ELEMENT_INFO[hud.element].name}充能 ${hud.elementCharge}／${ELEMENT_EVERY_VOLLEYS - 1}，${hud.elementCharge >= ELEMENT_EVERY_VOLLEYS - 1 ? "下一輪射出" : "集滿後下一輪射出"}`}
+            >
+              <span aria-hidden>{ELEMENT_INFO[hud.element].icon}</span>
+              <span>{ELEMENT_INFO[hud.element].name}</span>
+              <span className="flex gap-0.5" aria-hidden>
+                {Array.from({ length: ELEMENT_EVERY_VOLLEYS - 1 }, (_, i) => (
+                  <span
+                    key={i}
+                    className={`h-2 w-2 rounded-full ${
+                      i < hud.elementCharge ? "bg-yellow-300" : "bg-white/30"
+                    }`}
+                  />
+                ))}
+              </span>
+              {hud.elementCharge >= ELEMENT_EVERY_VOLLEYS - 1 && (
+                <span className="text-yellow-300">下一輪！</span>
+              )}
+            </div>
+          )}
           {/* back arrow, bottom-left like the reference */}
           <button
             type="button"
@@ -951,6 +1359,9 @@ export function App() {
                 <div className="text-2xl font-black">暫停中</div>
                 <p className="mt-1 text-sm text-lime-200">
                   攻擊 {hud.attack}（門加成 {hud.bonus >= 0 ? `+${hud.bonus}` : hud.bonus}）
+                  {hud.element
+                    ? ` · ${ELEMENT_INFO[hud.element].icon}${ELEMENT_INFO[hud.element].name}每5輪射出`
+                    : ""}
                 </p>
                 <button
                   type="button"
@@ -1042,6 +1453,7 @@ export function App() {
     return (
       <div className="flex h-dvh flex-col bg-gradient-to-b from-[#3d7ea6] to-[#2b5f83] text-white select-none">
         <SafeAreaTopScrim />
+        {elementChoiceModal()}
         <div className="flex items-center justify-between px-4 pt-3">
           <span className="rounded-full bg-black/45 py-1 pr-3 pl-1.5 text-sm font-black">
             ⭐ {save.stars}
@@ -1049,11 +1461,13 @@ export function App() {
           <span className="text-xs font-bold text-sky-100">
             攻擊 {stats.attack} · 箭 {stats.arrowsPerMember} · 小隊 {stats.members}
             {stats.pierce > 0 ? ` · 貫穿 ${stats.pierce}` : ""}
+            {stats.element ? ` · ${ELEMENT_INFO[stats.element].icon}${ELEMENT_INFO[stats.element].name}` : ""}
           </span>
         </div>
         <div className="mx-auto mt-2 rounded-full bg-[#cdeef7] px-10 py-1.5 text-lg font-black tracking-widest text-[#1d4e63] shadow">
           祖瑪天賦
         </div>
+        <div className="px-5 pt-2">{elementPicker()}</div>
         <div className="relative mt-3 flex-1 overflow-y-auto px-5 pb-4">
           <div className="relative mx-auto max-w-sm">
             <div className="absolute top-2 bottom-2 left-1/2 w-1.5 -translate-x-1/2 rounded bg-black/30" />
@@ -1094,6 +1508,11 @@ export function App() {
                       <span className="block truncate text-[15px] font-black">
                         等級:{node.level} {node.name}
                       </span>
+                      {node.level === ELEMENT_UNLOCK_TALENT && (
+                        <span className="block text-xs font-bold">
+                          ＋ 解鎖元素箭 3 擇 1（爆炸／閃電／冰凍），鋼鐵蛇開始出沒
+                        </span>
+                      )}
                       {isNext && <span className="text-xs font-bold">下一級 · 點按升級</span>}
                     </span>
                     {!owned && <span aria-hidden className="text-sm">🔒</span>}
@@ -1152,6 +1571,7 @@ export function App() {
     return (
       <div className="h-dvh overflow-y-auto bg-gradient-to-b from-[#3d7ea6] to-[#2b5f83] text-white select-none">
         <SafeAreaTopScrim />
+        {elementChoiceModal()}
         <div className="mx-auto max-w-md px-5 pt-4 pb-safe">
           <div className="flex items-center gap-3">
             <button
@@ -1165,7 +1585,7 @@ export function App() {
             <h1 className="text-xl font-black tracking-widest">存檔與設定</h1>
           </div>
           <div className="mt-4 rounded-3xl bg-white/10 p-4 text-sm leading-6">
-            <div>⭐ 星星 {save.stars} · 天賦等級 {save.talent}{save.endless > 0 ? ` +無盡${save.endless}` : ""}</div>
+            <div>⭐ 星星 {save.stars} · 天賦等級 {save.talent}{save.endless > 0 ? ` +無盡${save.endless}` : ""}{save.element ? ` · ${ELEMENT_INFO[save.element].icon}${ELEMENT_INFO[save.element].name}` : ""}</div>
             <div>進度：第 {save.highestUnlocked} 章 · 通關 {save.stats.wins} · 失敗 {save.stats.fails} · 消滅蛇段 {save.stats.kills}</div>
             <div>{saveOk ? "進度自動存在這支手機裡，遊玩不耗 token。" : "⚠ 本機存檔寫入失敗，請用存檔碼備份。"}</div>
           </div>
@@ -1188,6 +1608,7 @@ export function App() {
             </button>
           </div>
           <div className="mt-4">{archerSkinPicker()}</div>
+          <div className="mt-4">{elementPicker()}</div>
           <button
             type="button"
             className="mt-4 w-full rounded-2xl bg-yellow-400 py-3 font-black text-amber-900 active:scale-[0.98]"
@@ -1251,6 +1672,7 @@ export function App() {
   return (
     <div className="flex h-dvh flex-col overflow-y-auto bg-gradient-to-b from-[#4a90b8] via-[#3d7ea6] to-[#2b5f83] text-white select-none">
       <SafeAreaTopScrim />
+        {elementChoiceModal()}
       <div className="mx-auto flex w-full max-w-md flex-1 flex-col px-5 pt-3 pb-safe">
         <div className="flex items-center justify-between">
           <span className="rounded-full bg-black/45 py-1 pr-3 pl-1.5 text-sm font-black">⭐ {save.stars}</span>
@@ -1288,6 +1710,7 @@ export function App() {
         <div className="mt-1 text-center text-xs font-bold text-sky-100">
           天賦等級 {save.talent} · 攻擊 {stats.attack} · 箭 {stats.arrowsPerMember} · 小隊 {stats.members}
           {stats.pierce > 0 ? ` · 貫穿之箭 ${stats.pierce}` : ""}
+          {stats.element ? ` · ${ELEMENT_INFO[stats.element].icon}${ELEMENT_INFO[stats.element].name}` : ""}
         </div>
 
         {/* chapter progress reward track */}
@@ -1337,7 +1760,7 @@ export function App() {
             ◀
           </button>
           <div className="relative w-56 overflow-hidden rounded-2xl border-4 border-lime-200/80 bg-[#5da83c] shadow-xl">
-            <svg viewBox="0 0 420 760" className="block h-64 w-full" aria-hidden>
+            <svg viewBox="0 0 420 760" className="block h-40 w-full" aria-hidden>
               <polyline
                 points={PATH_POINTS.map(([x, y]) => `${x},${y}`).join(" ")}
                 fill="none" stroke="#d9c08a" strokeWidth="52" strokeLinejoin="round" strokeLinecap="round"
@@ -1372,7 +1795,7 @@ export function App() {
           </button>
         </div>
         <div className="mt-2 text-center text-xs font-bold text-sky-100">
-          一條蛇 {info.totalSections} 段相連
+          一條蛇 {info.totalSections} 段相連{elementUnlocked && save.element ? " · 含鋼鐵蛇（普通箭格擋）" : ""}
           {chapter >= save.highestUnlocked
             ? ` · 首次過關 ⭐${info.winStars + info.firstClearBonus}${
                 MILESTONES.includes(chapter) ? ` · 里程碑 +${MILESTONE_STARS}` : ""
@@ -1380,10 +1803,7 @@ export function App() {
             : " · 已通關，重打不發星星"}
         </div>
 
-        <div className="mt-3">{archerSkinPicker()}</div>
-        {notice && <div className="mt-1.5 text-center text-sm font-bold text-yellow-200">{notice}</div>}
-
-        <div className="mt-4 flex items-stretch justify-center gap-2">
+        <div className="mt-3 flex items-stretch justify-center gap-2">
           <button
             type="button"
             className="w-36 rounded-2xl border-b-4 border-amber-600 bg-gradient-to-b from-yellow-300 to-amber-400 py-2.5 text-amber-900 shadow-xl active:scale-[0.97]"
@@ -1408,10 +1828,25 @@ export function App() {
             ⭐ 星星夠了，去天賦點等級 {nextNode.level}：{nextNode.name}
           </div>
         )}
+        {elementUnlocked && !save.element && (
+          <button
+            type="button"
+            className="mt-2 w-full rounded-2xl bg-yellow-400 py-2.5 font-black text-amber-900 active:scale-[0.98]"
+            onClick={() => { setPendingChapter(null); setShowElementChoice(true); }}
+          >
+            ⚠ 先選元素箭（3 擇 1）才能開打
+          </button>
+        )}
+        {notice && <div className="mt-1.5 text-center text-sm font-bold text-yellow-200">{notice}</div>}
+
+        <div className="mt-3">{archerSkinPicker()}</div>
+        <div className="mt-3">{elementPicker()}</div>
         <p className="mt-auto pt-4 pb-2 text-center text-xs leading-5 text-sky-100/90">
-          拖動左右移動莉亞，箭會自動連射。蛇身開局整條相連，打死中間的蛇段時前段會往回退、停在間隔處不會直接接回；打爆蛇段只會爆開、不會掉下來；+- 球本身沒血量，是搭載在蛇身上，
+          拖動左右移動莉亞，箭會自動連射。蛇的血量加厚了，蛇頭會一路突破到中段甚至更下面，別讓它衝過紅線。蛇身開局整條相連，打死中間的蛇段時前段會往回退、停在間隔處不會直接接回；打爆蛇段只會爆開、不會掉下來；+- 球本身沒血量，是搭載在蛇身上，
           打掉搭載它的那段蛇，球才會掉下來：綠色 +球接住加攻擊，紅色 -球躲開。越後面的蛇段血量越厚，要靠接 +球把攻擊疊上去才打得動；
-          每局血量與 +- 球的位置、數值都會重新隨機，同章總難度相近，章節越後越難。蛇頭衝過紅線就失敗，消滅全部蛇段通關。
+          每局血量與 +- 球的位置、數值都會重新隨機，同章總難度相近，章節越後越難。消滅全部蛇段通關。
+          天賦等級 {ELEMENT_UNLOCK_TALENT} 解鎖元素箭 3 擇 1（爆炸／閃電／冰凍）：每 4 輪普通射擊後第 5 輪額外射出，普通箭照常連射，元素箭不吃穿透。
+          解鎖後灰色鋼鐵蛇會出沒，普通箭會被它格擋、穿不過去，必須用元素箭打倒（它血量較少；被冰凍時普通箭可以傷它）。
           星星（天賦點數）只有第一次過關才會發，重打已通關的章節和失敗都不發。
         </p>
       </div>
@@ -1536,7 +1971,7 @@ function drawScene(
   ctx.stroke();
 
   // the one continuous snake chain
-  for (const snake of e.snakes) drawSnake(ctx, snake, now);
+  for (const snake of e.snakes) drawSnake(ctx, snake, now, e.time);
 
   // +- gate orbs dropping toward the archer: catch green, dodge red.
   // (Snake body balls never drop; destroyed sections burst in place.)
@@ -1549,6 +1984,10 @@ function drawScene(
   // composite so the cyan stays cyan on the bright road), with a short
   // fading trail under each tail.
   for (const arrow of e.arrows) {
+    if (arrow.element) {
+      drawElementalArrow(ctx, arrow.x, arrow.y, arrow.element, now);
+      continue;
+    }
     const grad = ctx.createLinearGradient(arrow.x, arrow.y + 52, arrow.x, arrow.y + 16);
     grad.addColorStop(0, "rgba(103,232,249,0)");
     grad.addColorStop(1, "rgba(103,232,249,0.35)");
@@ -1579,6 +2018,10 @@ function drawScene(
       ctx.stroke();
     }
   }
+
+  // elemental impact effects: explosion ring over its 3x3 grid, lightning
+  // bolts to every zapped section, ice ring on the frozen section.
+  for (const fx of e.effects) drawEffect(ctx, fx);
 
   // archers + bonus plaque. The draw animation is locked to the volley
   // rhythm: phase 0 is the instant a volley is released, phase 1 the next.
@@ -1659,7 +2102,11 @@ function drawGateOrb(
   ctx.restore();
 }
 
-function drawSnake(ctx: CanvasRenderingContext2D, snake: Snake, now: number) {
+const STEEL_COLOR = { body: "#94a3b8", dark: "#475569", light: "#e2e8f0" };
+
+function drawSnake(
+  ctx: CanvasRenderingContext2D, snake: Snake, now: number, time: number,
+) {
   // One continuous chain, drawn tail to head so front balls overlap the
   // ones behind. Balls still off the road (s < 0, tail yet to enter) are
   // skipped rather than clamped onto the entry point, so the entering
@@ -1668,13 +2115,16 @@ function drawSnake(ctx: CanvasRenderingContext2D, snake: Snake, now: number) {
   for (let ei = alive.length - 1; ei >= 0; ei -= 1) {
     const el = alive[ei];
     if (!el) continue;
-    const color = SECTION_COLORS[el.colorIdx] ?? SECTION_COLORS[0];
+    const color = el.steel
+      ? STEEL_COLOR
+      : SECTION_COLORS[el.colorIdx] ?? SECTION_COLORS[0];
     if (!color) continue;
+    const frozen = time < el.frozenUntil;
     for (let i = el.balls - 1; i >= 0; i -= 1) {
       const s = el.s - i * SPACING;
       if (s < 0 || s > PATH_LENGTH) continue;
       const pos = pointAt(s);
-      drawBall(ctx, pos.x, pos.y, pos.angle, color, el.flash);
+      drawBall(ctx, pos.x, pos.y, pos.angle, color, el.flash, 1, el.steel, frozen);
     }
   }
   // +- balls mounted on their carrier section's body, smaller than the
@@ -1704,8 +2154,19 @@ function drawSnake(ctx: CanvasRenderingContext2D, snake: Snake, now: number) {
     ctx.lineWidth = 4.5;
     ctx.strokeStyle = "rgba(0,0,0,0.72)";
     ctx.strokeText(label, pos.x, pos.y + 1);
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = time < el.frozenUntil ? "#a5f3fc" : el.steel ? "#fde68a" : "#ffffff";
     ctx.fillText(label, pos.x, pos.y + 1);
+    if (el.steel) {
+      ctx.font = `900 13px ${FONT}`;
+      ctx.lineWidth = 3.5;
+      ctx.strokeText(time < el.frozenUntil ? "❄" : "🛡", pos.x, pos.y - BALL_R - 4);
+      ctx.fillText(time < el.frozenUntil ? "❄" : "🛡", pos.x, pos.y - BALL_R - 4);
+    } else if (time < el.frozenUntil) {
+      ctx.font = `900 15px ${FONT}`;
+      ctx.lineWidth = 3.5;
+      ctx.strokeText("❄", pos.x, pos.y - BALL_R - 4);
+      ctx.fillText("❄", pos.x, pos.y - BALL_R - 4);
+    }
   }
   // A head on the front of each separated part and a tail tip on its
   // rear, like the separate snakes in the video. Parts are split where
@@ -1722,7 +2183,10 @@ function drawSnake(ctx: CanvasRenderingContext2D, snake: Snake, now: number) {
       const s = el.s + 12;
       if (s >= 0 && s <= PATH_LENGTH) {
         const pos = pointAt(s);
-        drawHead(ctx, pos.x, pos.y, pos.angle, (snake.headColor + partIndex) % HEAD_COLORS.length, now);
+        drawHead(
+          ctx, pos.x, pos.y, pos.angle,
+          (snake.headColor + partIndex) % HEAD_COLORS.length, now, el.steel,
+        );
       }
       partIndex += 1;
     }
@@ -1757,7 +2221,7 @@ function drawTailTip(ctx: CanvasRenderingContext2D, x: number, y: number, angle:
 function drawBall(
   ctx: CanvasRenderingContext2D, x: number, y: number, angle: number,
   color: { body: string; dark: string; light: string }, flash: number,
-  alpha = 1,
+  alpha = 1, steel = false, frozen = false,
 ) {
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -1771,6 +2235,20 @@ function drawBall(
   ctx.beginPath();
   ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
   ctx.fill();
+  if (steel) {
+    // armoured plate: dark rim + rivets, so steel reads at a glance
+    ctx.strokeStyle = "#334155";
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, BALL_R - 2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "#e2e8f0";
+    for (const [rx, ry] of [[-14, -14], [14, -14], [-14, 14], [14, 14]] as const) {
+      ctx.beginPath();
+      ctx.arc(rx, ry, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
   // scale chevrons
   ctx.strokeStyle = color.dark;
   ctx.globalAlpha = alpha * 0.55;
@@ -1795,14 +2273,149 @@ function drawBall(
     ctx.fill();
     ctx.globalAlpha = alpha;
   }
+  if (frozen) {
+    // ice shell over the whole ball
+    ctx.globalAlpha = alpha * 0.55;
+    ctx.fillStyle = "#bae6fd";
+    ctx.beginPath();
+    ctx.arc(0, 0, BALL_R + 1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = "rgba(224,242,254,0.95)";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, BALL_R - 1, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.8)";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-12, -16); ctx.lineTo(-3, -4); ctx.lineTo(-10, 8);
+    ctx.moveTo(13, -13); ctx.lineTo(5, -1); ctx.lineTo(12, 12);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** The elemental arrow in flight: a fat glowing arrow in the element's
+ *  colour, clearly distinct from the cyan normal arrows. */
+function drawElementalArrow(
+  ctx: CanvasRenderingContext2D, x: number, y: number,
+  kind: ElementKind, now: number,
+) {
+  const info = ELEMENT_INFO[kind];
+  const pulse = 1 + Math.sin(now / 60) * 0.12;
+  ctx.save();
+  ctx.translate(x, y);
+  // glow halo + trail
+  const halo = ctx.createRadialGradient(0, 0, 2, 0, 0, 30 * pulse);
+  halo.addColorStop(0, info.color);
+  halo.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, 30 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  const trail = ctx.createLinearGradient(0, 58, 0, 10);
+  trail.addColorStop(0, "rgba(0,0,0,0)");
+  trail.addColorStop(1, info.color);
+  ctx.strokeStyle = trail;
+  ctx.lineWidth = 7;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(0, 58);
+  ctx.lineTo(0, 12);
+  ctx.stroke();
+  // shaft + head
+  ctx.strokeStyle = info.color;
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(0, 20);
+  ctx.lineTo(0, -12);
+  ctx.stroke();
+  ctx.fillStyle = info.color;
+  ctx.beginPath();
+  ctx.moveTo(0, -24);
+  ctx.lineTo(-9, -8);
+  ctx.lineTo(9, -8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(0, -19);
+  ctx.lineTo(-4.5, -9);
+  ctx.lineTo(4.5, -9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.font = `900 15px ${FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(info.icon, 0, 16);
+  ctx.restore();
+}
+
+/** Elemental impact visuals. */
+function drawEffect(ctx: CanvasRenderingContext2D, fx: VisualEffect) {
+  const k = Math.min(1, fx.life / fx.maxLife);
+  const info = ELEMENT_INFO[fx.kind];
+  ctx.save();
+  if (fx.kind === "explosion") {
+    // ring expanding to the exact splash radius, so the 3x3 grid the
+    // player sees is the area that actually took damage
+    ctx.globalAlpha = (1 - k) * 0.9;
+    ctx.strokeStyle = info.color;
+    ctx.lineWidth = 6 - k * 4;
+    ctx.beginPath();
+    ctx.arc(fx.x, fx.y, EXPLOSION_RADIUS * (0.25 + 0.75 * k), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = (1 - k) * 0.35;
+    ctx.fillStyle = "#ffd23e";
+    ctx.beginPath();
+    ctx.arc(fx.x, fx.y, EXPLOSION_RADIUS * (0.25 + 0.75 * k), 0, Math.PI * 2);
+    ctx.fill();
+  } else if (fx.kind === "lightning") {
+    ctx.globalAlpha = (1 - k) * 0.95;
+    ctx.strokeStyle = info.color;
+    ctx.lineWidth = 2.6;
+    ctx.lineJoin = "round";
+    for (const bolt of fx.bolts) {
+      // jagged bolt from the impact point to each zapped section
+      const mx = (fx.x + bolt.x) / 2 + (Math.sin(bolt.x * 12.9 + bolt.y) * 18);
+      const my = (fx.y + bolt.y) / 2 + (Math.cos(bolt.y * 7.7 + bolt.x) * 18);
+      ctx.beginPath();
+      ctx.moveTo(fx.x, fx.y);
+      ctx.lineTo(mx, my);
+      ctx.lineTo(bolt.x, bolt.y);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#f5d0fe";
+    ctx.beginPath();
+    ctx.arc(fx.x, fx.y, 10 * (1 - k) + 3, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.globalAlpha = (1 - k) * 0.9;
+    ctx.strokeStyle = info.color;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(fx.x, fx.y, 26 + k * 30, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.font = `900 ${22 + k * 10}px ${FONT}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("❄", fx.x, fx.y);
+  }
   ctx.restore();
 }
 
 function drawHead(
-  ctx: CanvasRenderingContext2D, x: number, y: number, angle: number, colorIdx: number, now: number,
+  ctx: CanvasRenderingContext2D, x: number, y: number, angle: number,
+  colorIdx: number, now: number, steel = false,
 ) {
-  const color = HEAD_COLORS[colorIdx] ?? HEAD_COLORS[0];
-  if (!color) return;
+  const base = HEAD_COLORS[colorIdx] ?? HEAD_COLORS[0];
+  if (!base) return;
+  const color = steel
+    ? { body: "#94a3b8", crest: "#475569", eye: "#fbbf24" }
+    : base;
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angle);

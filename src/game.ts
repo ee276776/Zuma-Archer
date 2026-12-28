@@ -7,6 +7,57 @@ export const SAVE_KEY = "wang-ye-you-xi-save-v1";
  *  reference art, or the RO female archer sprite. */
 export type ArcherSkin = "elf" | "ro";
 
+/** Elemental arrow chosen 1-of-3 once the talent level unlocks it. */
+export type ElementKind = "explosion" | "lightning" | "freeze";
+
+/** Talent level that unlocks the elemental arrow choice (and steel snakes). */
+export const ELEMENT_UNLOCK_TALENT = 12;
+/** One elemental arrow every this many volleys: 4 normal volleys, then the
+ *  5th volley also fires the elemental arrow. Normal arrows keep firing as
+ *  usual; the elemental arrow never pierces. */
+export const ELEMENT_EVERY_VOLLEYS = 5;
+/** Explosion splash radius in world units (about a 3x3 grid around the
+ *  impact: the row above/below is 64 away, far left/right is out of range). */
+export const EXPLOSION_RADIUS = 78;
+/** Explosion splash damage as a multiple of the current attack. */
+export const EXPLOSION_SPLASH_MULT = 1.0;
+/** Lightning damage to every on-field section, as a multiple of attack.
+ *  Deliberately less per target than the explosion splash. */
+export const LIGHTNING_MULT = 0.35;
+/** A frozen section stops for this long and blocks the sections behind it. */
+export const FREEZE_SECONDS = 1;
+/** After thawing, a section cannot be frozen again for this long, so the
+ *  every-5-volleys freeze cannot lock the snake in place permanently. */
+export const FREEZE_IMMUNE_SECONDS = 4;
+/** Steel section HP as a multiple of the attack expected when it is
+ *  reached: only a few elemental hits, far thinner than a normal section,
+ *  because normal arrows are blocked by it. */
+export const STEEL_HP_ATTACK_MULT = 4;
+
+export const ELEMENT_INFO: Record<
+  ElementKind,
+  { name: string; icon: string; color: string; desc: string }
+> = {
+  explosion: {
+    name: "爆炸箭",
+    icon: "💥",
+    color: "#ff7a1a",
+    desc: "每5輪射擊額外射出，命中爆炸，九宮格範圍內的蛇段都掉血（左右太遠的打不到）",
+  },
+  lightning: {
+    name: "閃電箭",
+    icon: "⚡",
+    color: "#b26bff",
+    desc: "每5輪射擊額外射出，命中後當前場上全部蛇段都被電到，單段扣血比爆炸箭少",
+  },
+  freeze: {
+    name: "冰凍箭",
+    icon: "❄️",
+    color: "#4fc3f7",
+    desc: "每5輪射擊額外射出，命中的蛇段冰凍1秒並擋住後面行進的蛇；鋼鐵蛇被冰凍時普通箭可以傷它",
+  },
+};
+
 export interface SaveData {
   version: 2;
   /** 星星: talent currency, 20 per talent level (as in the reference). */
@@ -22,6 +73,9 @@ export interface SaveData {
   music: boolean;
   /** Which archer appearance the squad uses. */
   archerSkin: ArcherSkin;
+  /** Elemental arrow chosen 1-of-3 after the unlock level; null = not
+   *  chosen yet (or not unlocked). Only one is ever active. */
+  element: ElementKind | null;
   stats: { wins: number; fails: number; kills: number; plays: number };
   updatedAt: number;
 }
@@ -36,6 +90,7 @@ export const defaultSave: SaveData = {
   sound: true,
   music: true,
   archerSkin: "elf",
+  element: null,
   stats: { wins: 0, fails: 0, kills: 0, plays: 0 },
   updatedAt: 0,
 };
@@ -69,6 +124,10 @@ export function sanitizeSave(raw: unknown): SaveData {
     sound: r.sound !== false,
     music: r.music !== false,
     archerSkin: r.archerSkin === "ro" ? "ro" : "elf",
+    element:
+      r.element === "explosion" || r.element === "lightning" || r.element === "freeze"
+        ? r.element
+        : null,
     stats: {
       wins: clampInt(statsRaw.wins, 0, 999999, 0),
       fails: clampInt(statsRaw.fails, 0, 999999, 0),
@@ -180,11 +239,19 @@ export interface TeamStats {
   fireRate: number; // volleys per second
   members: number;
   arrowsPerMember: number;
-  pierce: number; // extra sections an arrow passes through
+  pierce: number; // extra sections an arrow passes through (normal arrows
+  // only: the elemental arrow never pierces, and steel sections stop even
+  // piercing normal arrows)
   arrowSpeed: number;
+  /** Active elemental arrow, or null before the unlock / before choosing. */
+  element: ElementKind | null;
 }
 
-export function computeStats(talent: number, endless: number): TeamStats {
+export function computeStats(
+  talent: number,
+  endless: number,
+  element: ElementKind | null = null,
+): TeamStats {
   const stats: TeamStats = {
     attack: 1,
     // Measured from the reference video: one volley every ~0.267s.
@@ -193,6 +260,7 @@ export function computeStats(talent: number, endless: number): TeamStats {
     arrowsPerMember: 1,
     pierce: 0,
     arrowSpeed: 1550,
+    element: talent >= ELEMENT_UNLOCK_TALENT ? element : null,
   };
   for (let i = 0; i < Math.min(talent, TALENTS.length); i += 1) {
     const node = TALENTS[i];
@@ -250,7 +318,14 @@ export function expectedStatsForChapter(chapter: number): TeamStats {
     if (milestone < chapter) stars += MILESTONE_STARS;
   }
   const levels = Math.floor(stars / TALENT_COST);
-  return computeStats(Math.min(TALENTS.length, levels), Math.max(0, levels - TALENTS.length));
+  // Past the unlock level the player is expected to have picked an
+  // elemental arrow, so chapter HP (and the steel sections that come
+  // with it) is tuned assuming one is active.
+  return computeStats(
+    Math.min(TALENTS.length, levels),
+    Math.max(0, levels - TALENTS.length),
+    levels >= ELEMENT_UNLOCK_TALENT ? "explosion" : null,
+  );
 }
 
 /**
@@ -262,6 +337,18 @@ export function expectedStatsForChapter(chapter: number): TeamStats {
  * unkillable.
  */
 const EXPECTED_BONUS_PER_KILL = 0.95;
+
+/**
+ * Overall section-HP multiplier (+35%). Raised after playtesting showed
+ * the snake being wiped out before it ever broke through the middle
+ * rows: simulated auto-play at this multiplier has the head regularly
+ * pushing into the middle rows and beyond before the chain is
+ * destroyed, while a player who keeps catching + balls (the snowball
+ * the HP ramp assumes) can still clear the chapter. Much higher and
+ * mid chapters became near-unclearable in simulation, which would
+ * soft-lock progression since stars cannot be farmed.
+ */
+export const HP_MULTIPLIER = 1.35;
 
 /**
  * Snake speed measured from the reference video (chapter 7, 1080px wide):
@@ -323,7 +410,13 @@ function sectionTargetHp(chapter: number, index: number, totalSections: number):
   const baseTtk = targetClearSeconds / (totalSections * 1.275);
   const tailPressure = 1 + 0.55 * (totalSections <= 1 ? 0 : index / (totalSections - 1));
   const expectedAttack = expected.attack + EXPECTED_BONUS_PER_KILL * index;
-  return expectedAttack * dpsPerAttack * baseTtk * tailPressure;
+  // Playtesting: the snake died before ever breaking through the middle
+  // rows, so section HP is raised across the board (HP_MULTIPLIER). The
+  // elemental arrow adds damage / control past its unlock level, partly
+  // offset by steel sections blocking normal arrows, hence the smaller
+  // extra factor when an element is expected.
+  const elementFactor = expected.element ? 1.04 : 1;
+  return expectedAttack * dpsPerAttack * baseTtk * tailPressure * HP_MULTIPLIER * elementFactor;
 }
 
 export function chapterInfo(chapter: number): ChapterInfo {
@@ -356,10 +449,15 @@ export function chapterInfo(chapter: number): ChapterInfo {
 // never the identical snake twice.
 
 export interface ChapterLayout {
-  /** HP per section, head to tail. */
+  /** HP per section, head to tail. Steel sections carry far less HP. */
   hp: number[];
   /** +- balls: carrier section index (never the tail-most) and value. */
   gates: Array<{ carrierIndex: number; value: number }>;
+  /** Indices of steel sections: normal arrows are blocked by them (and
+   *  cannot pierce through), only the elemental arrow hurts them, except
+   *  while frozen, when normal arrows can damage them too. Empty before
+   *  the elemental arrow is unlocked and chosen. */
+  steelIndices: number[];
   totalHp: number;
   greenTotal: number;
   redTotal: number;
@@ -387,7 +485,11 @@ function distributeBudget(
   return values;
 }
 
-export function buildChapterLayout(chapter: number, rng: () => number): ChapterLayout {
+export function buildChapterLayout(
+  chapter: number,
+  rng: () => number,
+  steelEnabled = false,
+): ChapterLayout {
   const info = chapterInfo(chapter);
   const total = info.totalSections;
 
@@ -402,6 +504,34 @@ export function buildChapterLayout(chapter: number, rng: () => number): ChapterL
   const weightSum = weights.reduce((sum, w) => sum + w, 0);
   const hpTarget = info.totalHp * (0.96 + rng() * 0.08);
   const hp = weights.map((w) => Math.max(3, Math.round((w / weightSum) * hpTarget)));
+
+  // Steel sections appear once the elemental arrow is unlocked and
+  // chosen. A few per chapter, spaced apart and never among the first
+  // sections, so the player always has room to charge the elemental
+  // arrow. Their HP is only a few elemental hits (STEEL_HP_ATTACK_MULT
+  // times the attack expected at that point of the chain), far thinner
+  // than a normal section, because normal arrows cannot hurt them.
+  const steelIndices: number[] = [];
+  if (steelEnabled) {
+    const steelCount = Math.max(2, Math.min(4, Math.round(total * 0.14)));
+    const expected = expectedStatsForChapter(chapter);
+    let guard = 0;
+    while (steelIndices.length < steelCount && guard < 200) {
+      guard += 1;
+      const idx = 3 + Math.floor(rng() * Math.max(1, total - 5));
+      if (idx >= total - 1) continue;
+      if (steelIndices.some((s) => Math.abs(s - idx) < 4)) continue;
+      steelIndices.push(idx);
+    }
+    steelIndices.sort((a, b) => a - b);
+    for (const idx of steelIndices) {
+      const expectedAttack = expected.attack + EXPECTED_BONUS_PER_KILL * idx;
+      hp[idx] = Math.max(
+        3,
+        Math.min(hp[idx] ?? 3, Math.round(expectedAttack * STEEL_HP_ATTACK_MULT)),
+      );
+    }
+  }
 
   // +- balls. Counts jitter by at most one; value budgets stay near the
   // chapter norm (green averages +3.5, red averages -5.5, as before).
@@ -458,6 +588,7 @@ export function buildChapterLayout(chapter: number, rng: () => number): ChapterL
   return {
     hp,
     gates,
+    steelIndices,
     totalHp: hp.reduce((sum, value) => sum + value, 0),
     greenTotal: greenValues.reduce((sum, value) => sum + value, 0),
     redTotal: redValues.reduce((sum, value) => sum + value, 0),

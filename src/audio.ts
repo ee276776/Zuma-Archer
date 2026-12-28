@@ -47,6 +47,7 @@ class GameAudio {
   private musicOn = true;
   private lastShootAt = 0;
   private lastHitAt = 0;
+  private lastClangAt = 0;
 
   /** Create/resume the context. Call from any user gesture. */
   unlock() {
@@ -314,6 +315,81 @@ class GameAudio {
     this.tone({
       freq: 1180 + Math.random() * 300, slideTo: 500, dur: 0.1,
       type: "triangle", vol: 0.05, dest: "sfx",
+    });
+  }
+
+  /** Elemental arrow released (every 5th volley): a brighter twang whose
+   *  pitch colour matches the element. */
+  elementShoot(kind: "explosion" | "lightning" | "freeze") {
+    if (!this.ready()) return;
+    const base = kind === "explosion" ? 300 : kind === "lightning" ? 1400 : 980;
+    this.tone({
+      freq: base, slideTo: base * (kind === "explosion" ? 0.5 : 1.6),
+      dur: 0.16, type: "triangle", vol: 0.12, dest: "sfx",
+    });
+    this.noise({
+      dur: 0.18, vol: 0.05, dest: "sfx", filterType: "bandpass",
+      freq: kind === "freeze" ? 3600 : 1800, freqEnd: 900, q: 1.2,
+    });
+  }
+
+  /** Explosion arrow detonating in its 3x3 grid. */
+  explosion() {
+    if (!this.ready()) return;
+    this.noise({
+      dur: 0.42, vol: 0.26, dest: "sfx",
+      filterType: "lowpass", freq: 900, freqEnd: 90,
+    });
+    this.tone({ freq: 160, slideTo: 42, dur: 0.4, type: "sine", vol: 0.3, dest: "sfx" });
+    this.noise({
+      dur: 0.2, vol: 0.08, dest: "sfx", filterType: "highpass", freq: 2400,
+    });
+  }
+
+  /** Lightning arrow zapping every on-field section. */
+  lightning() {
+    if (!this.ready()) return;
+    this.noise({
+      dur: 0.28, vol: 0.14, dest: "sfx",
+      filterType: "highpass", freq: 5200, freqEnd: 1800,
+    });
+    [1760, 2349, 1568].forEach((f, i) =>
+      this.tone({
+        freq: f, slideTo: f * 0.6, dur: 0.12, type: "square",
+        vol: 0.045, dest: "sfx", delay: i * 0.045,
+      }),
+    );
+  }
+
+  /** Freeze arrow locking a section (and the queue behind it) in ice. */
+  freeze() {
+    if (!this.ready()) return;
+    [2093, 2637, 3136].forEach((f, i) =>
+      this.tone({
+        freq: f, dur: 0.22, type: "sine", vol: 0.06, dest: "sfx", delay: i * 0.05,
+      }),
+    );
+    this.noise({
+      dur: 0.3, vol: 0.05, dest: "sfx", filterType: "highpass", freq: 6800,
+    });
+  }
+
+  /** Normal arrow clanging off a steel section: blocked, no damage.
+   *  Throttled hard because whole volleys can hit the steel at once. */
+  steelClang() {
+    if (!this.ready() || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (now - this.lastClangAt < 0.16) return;
+    this.lastClangAt = now;
+    const detune = 0.92 + Math.random() * 0.16;
+    this.tone({
+      freq: 2217 * detune, dur: 0.14, type: "triangle", vol: 0.07, dest: "sfx",
+    });
+    this.tone({
+      freq: 2960 * detune, dur: 0.09, type: "sine", vol: 0.04, dest: "sfx",
+    });
+    this.noise({
+      dur: 0.05, vol: 0.04, dest: "sfx", filterType: "highpass", freq: 4200,
     });
   }
 
