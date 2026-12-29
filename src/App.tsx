@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
+  ARCHER_SKIN_INFO,
+  DEMON_STAGE_CHANCE,
+  DEMON_STAGE_REWARD_MULT,
   ELEMENT_EVERY_VOLLEYS,
   ELEMENT_INFO,
   ELEMENT_UNLOCK_TALENT,
@@ -29,6 +32,7 @@ import {
   buildChapterLayout,
   chapterInfo,
   computeStats,
+  isDemonStageChapter,
   decodeSave,
   encodeSave,
   loadSave,
@@ -45,8 +49,10 @@ import {
   archerBodyUrl,
   archerBowUrl,
   arrowUrl,
-  roArcherPreviewUrl,
-  roArcherUrl,
+  archerUrl,
+  soldierUrl,
+  swordsmanUrl,
+  gunnerUrl,
 } from "./sprites";
 
 /** Standalone (GitHub Pages) replacement for the Muse shell's top scrim:
@@ -80,22 +86,115 @@ const spriteReady = (img: HTMLImageElement): boolean => img.complete && img.natu
 /** Sprite frame aspect (height / width) shared by the body and bow layers. */
 const ARCHER_ASPECT = 356 / 328;
 
-// RO female archer, composited offline from the RO game's own sprite
-// atlases (atkfix bow-archer-female body + head-1-female hair, north /
-// back view): cells 0-8 are the 9-frame bow attack, cells 9-11 the
-// standby-bow idle. One cell is 207x291 (native 69x97 at 3x); the feet
-// origin sits at (0.435, 0.835) of the cell. The hair is the full
-// back-view head cell anchored per frame at the RO client's atk-melee
-// head offsets for this action, so it stays planted on her shoulders
-// through the draw instead of floating above them.
-const roArcherImg = loadSprite(roArcherUrl);
-const RO_CELL_W = 207;
-const RO_CELL_H = 291;
-const RO_ORIGIN_X = 0.435;
-const RO_ORIGIN_Y = 0.835;
+// Bow skin (archer), back view. The archer
+// sheet is the player's own 18-frame sprite sheet (brown hair, red
+// headband and scarf, long coat, back view) with the white background
+// cut out offline, feet re-anchored per frame, and the arrows she had
+// already shot plus their flash/spark effects removed - only her draw
+// motion remains (the nocked arrow at full draw stays; the game's own
+// cyan arrow is what flies). Cells 0-17 are the full cycle (idle ->
+// reach for an arrow -> nock -> draw -> release at frame 8 -> follow
+// through -> lower the bow), cells 18-20 standby idle.
+const archerImg = loadSprite(archerUrl);
+
+// Gunner skin: the player's own 18-frame sprite sheet (red hair, long
+// coat, red scarf, back view), white background cut out offline and
+// each frame re-anchored on her feet. Frames 0-5 raise the pistol,
+// 6-8 fire (muzzle flash), 9-12 smoke, 13-17 lower it back to idle.
+const gunnerImg = loadSprite(gunnerUrl);
+
+// Soldier skin (replaces the old hunter): the player's own 18-frame
+// sprite sheet (camo uniform, helmet, tactical vest, assault rifle),
+// white background cut out offline, feet re-anchored per frame, the
+// detached smoke puffs and ejected casings kept with their frames.
+// Frames 0-5 raise the rifle, 6-8 fire (muzzle flash), 9-12 smoke,
+// 13-17 lower it back to idle. She fires bullets like the gunner.
+const soldierImg = loadSprite(soldierUrl);
+
+// Swordsman skin (replaces the old sniper): the player's own 18-frame
+// sprite sheet (black ponytail, straw hat on his back, red scarf),
+// white background cut out offline (pale slash arcs kept), feet
+// re-anchored per frame. Frames 0-2 sword down, 3-5 raise overhead,
+// 6 thrust, 7 wind down, 8-9 slash arcs, 10-11 follow through,
+// 12-17 recover. He slashes crescent sword-qi, same width as an arrow.
+const swordsmanImg = loadSprite(swordsmanUrl);
+
+/** An 18-frame sheet skin's geometry (gunner / soldier / swordsman):
+ *  cell size, the feet-centre origin as fractions of the cell, the
+ *  hero display height of one cell (members are 14 less) chosen so
+ *  the body reads the same size as the other skins in battle and in
+ *  the preview cards, and the frame the volley starts on (muzzle
+ *  flash / slash arc) so the animation locks to the fire rate. */
+interface FrameSheet {
+  img: HTMLImageElement;
+  cellW: number;
+  cellH: number;
+  originX: number;
+  originY: number;
+  heroH: number;
+  startFrame: number;
+}
+const FRAME_SHEETS: Partial<Record<ArcherSkin, FrameSheet>> = {
+  gunner: {
+    img: gunnerImg, cellW: 225, cellH: 219,
+    originX: 69 / 225, originY: 211.5 / 219, heroH: 92, startFrame: 7,
+  },
+  soldier: {
+    img: soldierImg, cellW: 228, cellH: 226,
+    originX: 56 / 228, originY: 219 / 226, heroH: 88, startFrame: 7,
+  },
+  swordsman: {
+    img: swordsmanImg, cellW: 244, cellH: 232,
+    originX: 88 / 244, originY: 225 / 232, heroH: 88, startFrame: 8,
+  },
+};
+
+/** Skins that fire bullets (gunner / soldier) instead of arrows. */
+const isBulletSkin = (skin: ArcherSkin): boolean =>
+  ARCHER_SKIN_INFO[skin].projectile === "bullet";
+/** Projectile noun for labels: 箭 / 子彈 / 劍氣. */
+const projectileLabel = (skin: ArcherSkin): string =>
+  ARCHER_SKIN_INFO[skin].projectile === "bullet"
+    ? "子彈"
+    : ARCHER_SKIN_INFO[skin].projectile === "sword"
+      ? "劍氣"
+      : "箭";
+/** Elemental projectile noun: 元素箭 / 元素彈 / 元素劍氣. */
+const elementLabel = (skin: ArcherSkin): string =>
+  ARCHER_SKIN_INFO[skin].projectile === "bullet"
+    ? "元素彈"
+    : ARCHER_SKIN_INFO[skin].projectile === "sword"
+      ? "元素劍氣"
+      : "元素箭";
+
+interface BowSheet {
+  img: HTMLImageElement;
+  cellW: number;
+  cellH: number;
+  originX: number;
+  originY: number;
+  attackFrames: number;
+  releaseFrame: number;
+  /** Hero display height of one cell (members are 12 less); the
+   *  painted archer sheet needs a taller cell to put her body at
+   *  the same on-screen size as the other skins. */
+  displayH?: number;
+  /** Painted sheets downscale with smoothing; pixel-art sheets don't. */
+  smooth?: boolean;
+  /** Charge-glow centre as fractions of cell width / height. */
+  glowX?: number;
+  glowY?: number;
+}
+const BOW_SHEETS: Partial<Record<ArcherSkin, BowSheet>> = {
+  archer: {
+    img: archerImg, cellW: 216, cellH: 248,
+    originX: 80 / 216, originY: 240 / 248, attackFrames: 18, releaseFrame: 8,
+    displayH: 88, smooth: true, glowX: 0.42, glowY: 0.64,
+  },
+};
 
 type Screen = "home" | "battle" | "talent" | "save";
-type Phase = "idle" | "playing" | "paused" | "finished";
+type Phase = "idle" | "warning" | "playing" | "paused" | "finished";
 
 // Body size from the reference video: diameter ~123px of a 1080px-wide
 // screen (fixed for every section), i.e. ~48 units in this 420-wide
@@ -178,6 +277,15 @@ interface Arrow {
    *  fire alongside the normal volley every 5th volley and never pierce:
    *  they only affect the section they hit plus their element's area. */
   element: ElementKind | null;
+  /** Projectile look: arrow, bullet (gun skins) or sword-qi crescent
+   *  (swordsman, same width as the arrow). Mechanics (damage, pierce,
+   *  steel blocking) are unchanged; elemental shots match the look. */
+  kind: "arrow" | "bullet" | "sword";
+}
+/** Brass casing ejected by a gun skin on each shot. */
+interface Casing {
+  x: number; y: number; vx: number; vy: number;
+  rot: number; vr: number; life: number; maxLife: number;
 }
 /** Short-lived elemental visual: explosion ring, lightning bolts, ice ring. */
 interface VisualEffect {
@@ -194,13 +302,18 @@ interface Floater {
 }
 interface Engine {
   phase: Phase; chapter: number; stats: TeamStats; snakes: Snake[]; arrows: Arrow[];
+  casings: Casing[];
   particles: Particle[]; floaters: Floater[]; effects: VisualEffect[];
   fallingGates: FallingGate[]; fireballs: Fireball[];
   /** Fireballs that have hit the archer this run, across all demons.
    *  The next hit costs attack -(fireballHits + 1): -1, then -2, -3... */
   fireballHits: number;
-  /** Whether this run fields demon sections (piercing arrow owned). */
+  /** Whether this run fields demon sections (piercing arrow owned,
+   *  or a rare demon stage where every non-steel section is one). */
   demonsActive: boolean;
+  /** Rare demon stage: hell background, all non-steel sections are
+   *  demons, first-clear reward x1.5, WARNING subtitle before play. */
+  demonStage: boolean;
   /** Red flash timer after a fireball hit. */
   heroFlash: number;
   heroX: number; heroTargetX: number;
@@ -218,14 +331,20 @@ interface Hud {
   element: ElementKind | null;
   /** Normal volleys already fired toward the next elemental arrow (0-4). */
   elementCharge: number;
-  /** Demon sections are in this run (piercing arrow owned). */
+  /** Demon sections are in this run (piercing arrow owned, or the
+   *  rare demon stage turned the whole chain). */
   demonsActive: boolean;
+  /** This run is a rare demon stage (hell, reward x1.5). */
+  demonStage: boolean;
   /** Fireball hits taken this run; the next hit costs -(this + 1) attack. */
   fireballHits: number;
 }
 interface RunResult {
   win: boolean; chapter: number; stars: number; base: number; firstClear: number;
   milestone: number; isFirstClear: boolean;
+  /** Rare demon stage run; demonBonus is the extra stars the x1.5
+   *  final-reward multiplier added on a first clear (0 otherwise). */
+  demonStage: boolean; demonBonus: number;
   progress: number; sectionsKilled: number; sectionsTotal: number;
   fireballHits: number;
 }
@@ -233,8 +352,9 @@ interface RunResult {
 function makeEngine(): Engine {
   return {
     phase: "idle", chapter: 1, stats: computeStats(0, 0), snakes: [], arrows: [],
+    casings: [],
     particles: [], floaters: [], effects: [], fallingGates: [], fireballs: [],
-    fireballHits: 0, demonsActive: false, heroFlash: 0,
+    fireballHits: 0, demonsActive: false, demonStage: false, heroFlash: 0,
     heroX: WORLD_W / 2, heroTargetX: WORLD_W / 2,
     bonus: 0, plaquePulse: 0, time: 0, fireTimer: 0, volleyCount: 0,
     clangFloaterAt: -10, totalHp: 1, dealtHp: 0,
@@ -295,6 +415,59 @@ function memberPositions(members: number, heroX: number): Array<{ x: number; her
   });
 }
 
+/** Animated appearance preview card art: draws the exact same character
+ *  the battle scene uses, cycling through the shoot animation, so what
+ *  the player picks is what they get (bow draw, muzzle flash or
+ *  slash arc, matching the battle scene). */
+function SkinPreview({ skin }: { skin: ArcherSkin }) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    let raf = 0;
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const canvas = ref.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(2, 0, 0, 2, 0, 0);
+      ctx.clearRect(0, 0, 72, 72);
+      // soft ground disc so the chibi reads on the card
+      ctx.fillStyle = "rgba(255,255,255,0.14)";
+      ctx.beginPath();
+      ctx.ellipse(36, 60, 24, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const phase = (now / 620) % 1; // slower than battle so it can be seen
+      ctx.save();
+      // 18-frame sheet sprites are taller in battle but narrower, so
+      // scale 0.64 puts their preview at the same on-card height as
+      // the bow skins (0.56 made the gunner look a size smaller);
+      // x/y keep the muzzle flash / slash arc inside the card and
+      // feet on the ground disc (the soldier shifts 2px left for her
+      // wider rifle flash). The archer sheet's feet origin sits at
+      // her soles, so she shifts down 5px to stand on the same
+      // ground line at the same height.
+      const sheetSkin = skin in FRAME_SHEETS;
+      ctx.translate(36, sheetSkin ? 46 : skin === "archer" ? 43 : 38);
+      const previewScale = sheetSkin ? 0.64 : 0.7;
+      ctx.scale(previewScale, previewScale);
+      ctx.translate(-36, -38);
+      drawArcher(ctx, skin === "soldier" ? 25 : sheetSkin ? 27 : 36, 32, true, now, now / 1000, phase, 1, skin);
+      ctx.restore();
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [skin]);
+  return (
+    <canvas
+      ref={ref}
+      width={144}
+      height={144}
+      className="h-[72px] w-[72px]"
+      aria-hidden
+    />
+  );
+}
+
 export function App() {
   const [save, setSave] = useState<SaveData>(() => loadSave());
   const [screen, setScreen] = useState<Screen>("home");
@@ -303,7 +476,7 @@ export function App() {
   const [result, setResult] = useState<RunResult | null>(null);
   const [hud, setHud] = useState<Hud>({
     progress: 0, bonus: 0, attack: 1, sectionsKilled: 0, sectionsTotal: 0,
-    element: null, elementCharge: 0, demonsActive: false, fireballHits: 0,
+    element: null, elementCharge: 0, demonsActive: false, demonStage: false, fireballHits: 0,
   });
   const [notice, setNotice] = useState("");
   const [saveOk, setSaveOk] = useState(true);
@@ -362,6 +535,7 @@ export function App() {
       element: e.stats.element,
       elementCharge: e.volleyCount % ELEMENT_EVERY_VOLLEYS,
       demonsActive: e.demonsActive,
+      demonStage: e.demonStage,
       fireballHits: e.fireballHits,
     });
   }
@@ -385,65 +559,62 @@ export function App() {
     if (saveRef.current.archerSkin === skin) return;
     commitSave({ ...saveRef.current, archerSkin: skin });
     gameAudio.unlock();
-    gameAudio.click();
-    setNotice(skin === "ro" ? "射手外觀：RO弓箭手" : "射手外觀：精靈射手");
+    // Preview the skin's own attack sound so the pick is audible.
+    gameAudio.attack(skin, 1);
+    setNotice(`射手外觀：${ARCHER_SKIN_INFO[skin].name}（${ARCHER_SKIN_INFO[skin].desc}）`);
   }
-  /** Archer appearance picker, shared by the home menu and settings. */
+  /** Shooter appearance picker, shared by the home menu and settings.
+   *  Five looks: elf, archer, soldier, swordsman, gunner (soldier
+   *  and gunner fire bullets, swordsman slashes sword-qi). The whole
+   *  squad uses the chosen look; the choice is saved. */
   function archerSkinPicker() {
-    const options: Array<{ skin: ArcherSkin; name: string }> = [
-      { skin: "elf", name: "精靈射手" },
-      { skin: "ro", name: "RO弓箭手" },
-    ];
+    const options: ArcherSkin[] = ["elf", "archer", "soldier", "swordsman", "gunner"];
+    const selectedInfo = ARCHER_SKIN_INFO[save.archerSkin];
     return (
       <div>
-        <div className="text-center text-sm font-black tracking-widest">射手外觀</div>
-        <div className="mt-1.5 flex justify-center gap-2" role="group" aria-label="射手外觀">
-          {options.map(({ skin, name }) => {
+        <div className="text-center text-sm font-black tracking-widest">
+          射手外觀（全隊同步，存檔記住）
+        </div>
+        <div
+          className="mt-1.5 flex flex-wrap justify-center gap-2"
+          role="group"
+          aria-label="射手外觀"
+        >
+          {options.map((skin) => {
+            const info = ARCHER_SKIN_INFO[skin];
             const selected = save.archerSkin === skin;
+            const isNew = skin !== "elf";
             return (
               <button
                 key={skin}
                 type="button"
-                aria-label={`射手外觀：${name}`}
+                aria-label={`射手外觀：${info.name}，${info.desc}`}
                 aria-pressed={selected}
-                className={`flex w-32 flex-col items-center rounded-2xl border-2 px-2 pt-1.5 pb-2 active:scale-[0.97] ${
+                className={`relative flex w-[31%] min-w-[96px] flex-col items-center rounded-2xl border-2 px-1 pt-1 pb-1.5 active:scale-[0.97] ${
                   selected
                     ? "border-yellow-300 bg-yellow-400/25 shadow-lg"
                     : "border-white/25 bg-black/20"
                 }`}
                 onClick={() => chooseArcherSkin(skin)}
               >
-                <span className="relative block h-11 w-11">
-                  {skin === "elf" ? (
-                    <>
-                      <img
-                        src={archerBodyUrl}
-                        alt=""
-                        className="absolute inset-0 h-full w-full object-contain"
-                        draggable={false}
-                      />
-                      <img
-                        src={archerBowUrl}
-                        alt=""
-                        className="absolute inset-0 h-full w-full object-contain"
-                        draggable={false}
-                      />
-                    </>
-                  ) : (
-                    <img
-                      src={roArcherPreviewUrl}
-                      alt=""
-                      className="absolute inset-0 h-full w-full object-contain [image-rendering:pixelated]"
-                      draggable={false}
-                    />
-                  )}
+                {isNew && (
+                  <span className="absolute top-1 right-1 rounded-full bg-lime-400 px-1.5 py-px text-[9px] font-black text-lime-950">
+                    NEW
+                  </span>
+                )}
+                <SkinPreview skin={skin} />
+                <span className="text-sm leading-tight font-black">
+                  {selected ? "✓ " : ""}{info.name}
                 </span>
-                <span className="mt-0.5 text-sm font-black">
-                  {selected ? "✓ " : ""}{name}
+                <span className="text-[10px] leading-tight font-bold text-sky-100">
+                  {info.tag}{info.projectile === "bullet" ? " · 射子彈" : info.projectile === "sword" ? " · 砍劍氣" : ""}
                 </span>
               </button>
             );
           })}
+        </div>
+        <div className="mt-1.5 text-center text-xs font-bold text-sky-100">
+          目前：{selectedInfo.name} — {selectedInfo.desc}
         </div>
       </div>
     );
@@ -593,7 +764,22 @@ export function App() {
     // Once the piercing arrow is owned, demon sections join the chain:
     // thicker, and each drops fireballs straight down at the archer.
     const demonEnabled = saveRef.current.talent >= PIERCE_UNLOCK_TALENT;
-    const layout = buildChapterLayout(ch, rng, steelEnabled, demonEnabled);
+    // Rare demon stage: the chapter after every three chapters (4, 7,
+    // 10…) has a 50% chance to trigger. On the uncleared frontier the
+    // roll is made once and kept in the save, so failing and retrying
+    // keeps the same result instead of re-rolling until it triggers;
+    // replaying an already-cleared candidate chapter rolls fresh each
+    // time for fun (its reward is not paid again either way).
+    const demonCandidate = isDemonStageChapter(ch);
+    const onFrontier = ch >= saveRef.current.highestUnlocked;
+    const savedRoll =
+      demonCandidate && onFrontier && saveRef.current.demonStageRollChapter === ch;
+    const demonStage = demonCandidate
+      ? savedRoll
+        ? saveRef.current.demonStageActive
+        : Math.random() < DEMON_STAGE_CHANCE
+      : false;
+    const layout = buildChapterLayout(ch, rng, steelEnabled, demonEnabled, demonStage);
     const steelSet = new Set(layout.steelIndices);
     const demonSet = new Set(layout.demonIndices);
     // One snake, one chain at the start: every section (including the
@@ -614,8 +800,14 @@ export function App() {
         kind: "section", id: nextId++, colorIdx, hp, hpMax: hp, balls,
         s: cursor, flash: 0, dead: false, retreatLeft: 0,
         steel: steelSet.has(i), demon: demonSet.has(i),
-        // Staggered first shots so demons never open with a synced volley.
-        fireCooldown: 1.6 + rng() * 2.6, chargeLeft: 0, chargeX: 0, chargeY: 0,
+        // Staggered first shots so demons never open with a synced
+        // volley. In a demon stage the whole chain is demons, so the
+        // stagger spreads wider (and the update caps how many may
+        // charge at once) instead of opening with a wall of fire.
+        fireCooldown: demonStage
+          ? 2.2 + (i % 8) * 0.55 + rng() * 0.8
+          : 1.6 + rng() * 2.6,
+        chargeLeft: 0, chargeX: 0, chargeY: 0,
         frozenUntil: 0, freezeImmuneUntil: 0,
       });
       cursor -= balls * SPACING;
@@ -644,9 +836,10 @@ export function App() {
       saveRef.current.talent, saveRef.current.endless, saveRef.current.element,
     );
     e.snakes = snakes;
-    e.arrows = []; e.particles = []; e.floaters = []; e.effects = [];
+    e.arrows = []; e.casings = []; e.particles = []; e.floaters = []; e.effects = [];
     e.fallingGates = []; e.fireballs = [];
-    e.fireballHits = 0; e.demonsActive = demonEnabled; e.heroFlash = 0;
+    e.fireballHits = 0; e.demonsActive = demonEnabled || demonStage;
+    e.demonStage = demonStage; e.heroFlash = 0;
     e.heroX = WORLD_W / 2; e.heroTargetX = WORLD_W / 2;
     e.bonus = 0; e.plaquePulse = 0; e.time = 0; e.fireTimer = 0.25;
     e.volleyCount = 0; e.clangFloaterAt = -10;
@@ -654,12 +847,30 @@ export function App() {
     e.sectionsKilled = 0; e.sectionsTotal = sectionsTotal; e.gatesTaken = 0;
     setResult(null);
     const current = saveRef.current;
-    commitSave({ ...current, selectedChapter: ch, stats: { ...current.stats, plays: current.stats.plays + 1 } });
+    commitSave({
+      ...current,
+      selectedChapter: ch,
+      // Keep the frontier candidate chapter's roll: retries of the
+      // same chapter reuse it, the next candidate rolls again.
+      ...(demonCandidate && onFrontier
+        ? { demonStageRollChapter: ch, demonStageActive: demonStage }
+        : {}),
+      stats: { ...current.stats, plays: current.stats.plays + 1 },
+    });
     goScreen("battle");
-    changePhase("playing");
     syncHud();
     gameAudio.unlock();
-    gameAudio.battleStart();
+    if (demonStage) {
+      // WARNING subtitle first, battle only after it: the snake and
+      // the shooting stay frozen while the klaxon plays (the player
+      // can still drag into position).
+      changePhase("warning");
+      gameAudio.demonWarning();
+      vibrate([90, 70, 90, 70, 160]);
+    } else {
+      changePhase("playing");
+      gameAudio.battleStart();
+    }
   }
 
   function finishRun(win: boolean) {
@@ -677,7 +888,15 @@ export function App() {
     const firstClear = isFirstClear ? ci.firstClearBonus : 0;
     const milestone = isFirstClear && MILESTONES.includes(e.chapter) ? MILESTONE_STARS : 0;
     const base = isFirstClear ? ci.winStars : 0;
-    const stars = base + firstClear + milestone;
+    const rawStars = base + firstClear + milestone;
+    // Rare demon stage: the final reward is multiplied by 1.5 (rounded
+    // up to whole stars). It still only pays on a first clear, so a
+    // replayed demon stage cannot farm the multiplier.
+    const stars =
+      e.demonStage && isFirstClear
+        ? Math.ceil(rawStars * DEMON_STAGE_REWARD_MULT)
+        : rawStars;
+    const demonBonus = stars - rawStars;
     commitSave({
       ...current,
       stars: current.stars + stars,
@@ -694,7 +913,8 @@ export function App() {
       for (const el of snake.elements) el.chargeLeft = 0;
     }
     setResult({
-      win, chapter: e.chapter, stars, base, firstClear, milestone, isFirstClear, progress,
+      win, chapter: e.chapter, stars, base, firstClear, milestone, isFirstClear,
+      demonStage: e.demonStage, demonBonus, progress,
       sectionsKilled: e.sectionsKilled, sectionsTotal: e.sectionsTotal,
       fireballHits: e.fireballHits,
     });
@@ -941,7 +1161,11 @@ export function App() {
     burst(target.x, target.y, "#e2e8f0", 4, 90);
     if (e.time - e.clangFloaterAt > 0.7) {
       e.clangFloaterAt = e.time;
-      floater(target.x, target.y - 26, "🛡 格擋！要用元素箭", "#e2e8f0", 15);
+      floater(
+        target.x, target.y - 26,
+        `🛡 格擋！要用${elementLabel(saveRef.current.archerSkin)}`,
+        "#e2e8f0", 15,
+      );
     }
     return true;
   }
@@ -995,6 +1219,11 @@ export function App() {
       p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
     }
     e.particles = e.particles.filter((p) => p.life < p.maxLife);
+    for (const c of e.casings) {
+      c.life += dt; c.x += c.vx * dt; c.y += c.vy * dt;
+      c.vy += 620 * dt; c.rot += c.vr * dt;
+    }
+    e.casings = e.casings.filter((c) => c.life < c.maxLife);
     for (const f of e.floaters) { f.life += dt; f.y -= 46 * dt; }
     e.floaters = e.floaters.filter((f) => f.life < f.maxLife);
   }
@@ -1077,7 +1306,19 @@ export function App() {
     // homes. A frozen demon neither charges nor fires, and killing a
     // demon mid-charge cancels its shot. Demons still off the field do
     // not count down, so entering demons never fire instantly.
+    // In a demon stage every section is a demon, so shots are capped:
+    // only a few may charge / be in flight at once (the rest wait and
+    // retry shortly) and each demon's own interval is longer. Without
+    // the cap the whole chain would volley at once and there would be
+    // nowhere to dodge to.
     e.heroFlash = Math.max(0, e.heroFlash - dt * 2.2);
+    let activeShots = e.fireballs.length;
+    for (const snake of e.snakes) {
+      for (const el of snake.elements) {
+        if (el.demon && !el.dead && el.chargeLeft > 0) activeShots += 1;
+      }
+    }
+    const maxActiveShots = e.chapter < 7 ? 2 : 3;
     for (const snake of e.snakes) {
       for (const el of snake.elements) {
         if (!el.demon || el.dead) continue;
@@ -1086,9 +1327,10 @@ export function App() {
           el.chargeLeft -= dt;
           if (el.chargeLeft <= 0) {
             el.chargeLeft = 0;
-            el.fireCooldown =
-              FIREBALL_INTERVAL_MIN +
-              Math.random() * (FIREBALL_INTERVAL_MAX - FIREBALL_INTERVAL_MIN);
+            el.fireCooldown = e.demonStage
+              ? 9 + Math.random() * 4
+              : FIREBALL_INTERVAL_MIN +
+                Math.random() * (FIREBALL_INTERVAL_MAX - FIREBALL_INTERVAL_MIN);
             e.fireballs.push({ x: el.chargeX, y: el.chargeY, dead: false });
             burst(el.chargeX, el.chargeY, "#ff7a1a", 10, 110);
             gameAudio.fireballLaunch();
@@ -1104,6 +1346,13 @@ export function App() {
             el.fireCooldown = 0.6;
             continue;
           }
+          if (e.demonStage && activeShots >= maxActiveShots) {
+            // Demon stage shot cap: wait for a slot instead of adding
+            // another telegraph column to an already full sky.
+            el.fireCooldown = 0.35;
+            continue;
+          }
+          activeShots += 1;
           el.chargeLeft = FIREBALL_CHARGE_SECONDS;
           el.chargeX = centre.x;
           el.chargeY = centre.y;
@@ -1155,15 +1404,30 @@ export function App() {
     while (e.fireTimer <= 0) {
       e.fireTimer += interval;
       e.volleyCount += 1;
-      gameAudio.shoot(e.stats.members * e.stats.arrowsPerMember);
+      const projKind = ARCHER_SKIN_INFO[saveRef.current.archerSkin].projectile;
+      const bullet = projKind === "bullet";
+      gameAudio.attack(
+        saveRef.current.archerSkin,
+        e.stats.members * e.stats.arrowsPerMember,
+      );
       for (const member of memberPositions(e.stats.members, e.heroX)) {
         for (let i = 0; i < e.stats.arrowsPerMember; i += 1) {
           const offset = (i - (e.stats.arrowsPerMember - 1) / 2) * 15;
           e.arrows.push({
-            x: member.x + offset, y: ARCHER_Y - 34,
+            x: member.x + offset,
+            y: bullet ? ARCHER_Y - 16 : projKind === "sword" ? ARCHER_Y - 22 : ARCHER_Y - 34,
             pierceLeft: e.stats.pierce, hit: new Set<string>(), dead: false,
-            element: null,
+            element: null, kind: projKind,
           });
+          if (bullet) {
+            // Ejected brass casing flicks out to the right and falls.
+            e.casings.push({
+              x: member.x + offset + 16, y: ARCHER_Y - 12,
+              vx: 62 + Math.random() * 46, vy: -118 - Math.random() * 52,
+              rot: Math.random() * Math.PI, vr: 9 + Math.random() * 8,
+              life: 0, maxLife: 0.72,
+            });
+          }
         }
       }
       // Every 5th volley (after 4 normal ones) the hero also fires the
@@ -1172,9 +1436,9 @@ export function App() {
       if (e.stats.element && e.volleyCount % ELEMENT_EVERY_VOLLEYS === 0) {
         gameAudio.elementShoot(e.stats.element);
         e.arrows.push({
-          x: e.heroX, y: ARCHER_Y - 40,
+          x: e.heroX, y: bullet ? ARCHER_Y - 20 : projKind === "sword" ? ARCHER_Y - 26 : ARCHER_Y - 40,
           pierceLeft: 0, hit: new Set<string>(), dead: false,
-          element: e.stats.element,
+          element: e.stats.element, kind: projKind,
         });
         syncHud();
       }
@@ -1254,6 +1518,20 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Demon stage WARNING subtitle: hold the battle frozen under the
+  // klaxon for a few seconds, then start fighting. Leaving during the
+  // warning cancels the timer (phase/screen change runs the cleanup).
+  useEffect(() => {
+    if (screen !== "battle" || phase !== "warning") return;
+    const t = window.setTimeout(() => {
+      if (screenRef.current !== "battle" || phaseRef.current !== "warning") return;
+      changePhase("playing");
+      gameAudio.battleStart();
+    }, 2800);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, phase]);
+
   // BGM + SFX: browsers need a user gesture before audio can start, so
   // unlock on the first press anywhere; keep toggles and music intensity
   // (menu vs battle) in sync with the save and the current screen.
@@ -1318,12 +1596,21 @@ export function App() {
   }
   function onPointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    if (phaseRef.current !== "playing") return;
-    engine().heroTargetX = Math.min(WORLD_W - 30, Math.max(30, canvasPos(event).x));
+    // Dragging also works under the demon-stage WARNING so the player
+    // can take position before the battle starts.
+    if (phaseRef.current !== "playing" && phaseRef.current !== "warning") return;
+    const x = Math.min(WORLD_W - 30, Math.max(30, canvasPos(event).x));
+    engine().heroTargetX = x;
+    if (phaseRef.current === "warning") engine().heroX = x;
   }
   function onPointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
-    if (phaseRef.current !== "playing" || event.buttons === 0) return;
-    engine().heroTargetX = Math.min(WORLD_W - 30, Math.max(30, canvasPos(event).x));
+    if (
+      (phaseRef.current !== "playing" && phaseRef.current !== "warning") ||
+      event.buttons === 0
+    ) return;
+    const x = Math.min(WORLD_W - 30, Math.max(30, canvasPos(event).x));
+    engine().heroTargetX = x;
+    if (phaseRef.current === "warning") engine().heroX = x;
   }
 
   function buyTalent() {
@@ -1383,6 +1670,8 @@ export function App() {
       selectedChapter: 1, sound: saveRef.current.sound, music: saveRef.current.music,
       archerSkin: saveRef.current.archerSkin,
       element: null,
+      demonStageRollChapter: 0,
+      demonStageActive: false,
       stats: { wins: 0, fails: 0, kills: 0, plays: 0 }, updatedAt: Date.now(),
     });
     setConfirmReset(false);
@@ -1392,18 +1681,32 @@ export function App() {
   const nextNode = TALENTS[save.talent];
   const chapterState =
     chapter < save.highestUnlocked ? "已通關" : chapter === save.highestUnlocked ? "進行中" : "未解鎖";
+  // Rare demon stage candidate (chapter after every three: 4, 7, 10…).
+  // On the frontier the roll is saved once made, so the home screen can
+  // say whether this chapter already triggered; before the first start
+  // it only shows the 50% chance, keeping the WARNING a surprise.
+  const demonCandidate = isDemonStageChapter(chapter);
+  const demonRollKnown =
+    demonCandidate &&
+    chapter >= save.highestUnlocked &&
+    save.demonStageRollChapter === chapter;
+  const demonKnownActive = demonRollKnown && save.demonStageActive;
 
   // ------------------------------------------------------------------ battle
   if (screen === "battle") {
     return (
-      <div className="flex h-dvh flex-col bg-[#4c9a2a] text-white select-none">
+      <div
+        className={`flex h-dvh flex-col text-white select-none ${
+          hud.demonStage ? "bg-[#1a0205]" : "bg-[#4c9a2a]"
+        }`}
+      >
         <SafeAreaTopScrim />
         {elementChoiceModal()}
         <div className="relative flex-1 overflow-hidden">
           <canvas
             ref={canvasRef}
             className="absolute inset-0 h-full w-full touch-none"
-            aria-label={`第${engine().chapter}章戰鬥畫面，拖動手指左右移動射手`}
+            aria-label={`第${engine().chapter}章${hud.demonStage ? "惡魔關卡，地獄戰場，" : ""}戰鬥畫面，拖動手指左右移動射手`}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
           />
@@ -1440,22 +1743,30 @@ export function App() {
             </button>
             <button
               type="button"
-              aria-label={phase === "playing" ? "暫停" : "繼續"}
+              aria-label={
+                phase === "warning"
+                  ? "惡魔關卡警告中，戰鬥即將開始"
+                  : phase === "playing"
+                    ? "暫停"
+                    : "繼續"
+              }
               className="rounded-full bg-black/45 px-2.5 py-1 text-xs font-black"
               onClick={() => {
                 if (phase === "playing") changePhase("paused");
                 else if (phase === "paused") changePhase("playing");
               }}
             >
-              {phase === "playing" ? "⏸" : "▶"}
+              {phase === "warning" ? "⚠" : phase === "playing" ? "⏸" : "▶"}
             </button>
           </div>
           <div className="pointer-events-none absolute inset-x-0 top-9 text-center text-[11px] font-bold text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.6)]">
-            {hud.demonsActive
-              ? "😈 惡魔蛇火球垂直落下，看到紅色虛線快閃開！中彈攻擊遞減"
+            {hud.demonStage
+              ? "😈 惡魔關卡 x1.5 · 全蛇惡魔化（鋼鐵除外）· 紅線快閃！"
+              : hud.demonsActive
+                ? "😈 惡魔蛇火球垂直落下，看到紅色虛線快閃開！中彈攻擊遞減"
               : hud.element
-                ? "拖動移動莉亞 · 接綠球躲紅球 · 鋼鐵蛇要用元素箭打"
-                : "拖動移動莉亞 · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開"}
+                ? `拖動移動${save.archerSkin === "elf" || save.archerSkin === "archer" ? "莉亞" : ARCHER_SKIN_INFO[save.archerSkin].name} · 接綠球躲紅球 · 鋼鐵蛇要用${elementLabel(save.archerSkin)}打`
+                : `拖動移動${save.archerSkin === "elf" || save.archerSkin === "archer" ? "莉亞" : ARCHER_SKIN_INFO[save.archerSkin].name} · 打掉搭載 +球的蛇段接住它 · -球掉下來要躲開`}
           </div>
           {hud.element && (
             <div
@@ -1501,14 +1812,52 @@ export function App() {
             ←
           </button>
           <div className="pointer-events-none absolute inset-x-0 bottom-4 text-center text-sm font-black tracking-widest [text-shadow:0_1px_3px_rgba(0,0,0,0.7)]">
-            第{engine().chapter}章
+            第{engine().chapter}章{hud.demonStage ? " · 😈 惡魔關卡 · 獎勵 x1.5" : ""}
           </div>
+
+          {phase === "warning" && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              aria-label={`警告，惡魔關卡出現，第${engine().chapter}章全部蛇惡魔化，鋼鐵蛇除外，最終獎勵一點五倍，戰鬥即將開始`}
+              className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/45 px-4"
+            >
+              <div className="demon-warning-stripes h-5 w-[110%] -rotate-1 shadow-lg" aria-hidden />
+              <div className="demon-warning-slam mt-3 w-full max-w-md border-4 border-red-600 bg-black/85 px-4 py-5 text-center shadow-[0_0_45px_rgba(225,6,0,0.65)]">
+                <div className="demon-warning-flash text-4xl font-black tracking-[0.28em] text-red-500 [text-shadow:0_0_18px_rgba(225,6,0,0.9)]">
+                  ⚠ WARNING ⚠
+                </div>
+                <div className="mt-3 text-5xl leading-tight font-black tracking-widest text-white [text-shadow:0_3px_0_rgba(225,6,0,0.85)]">
+                  惡魔關卡
+                  <br />
+                  出現！！
+                </div>
+                <div className="mt-3 text-sm font-black tracking-widest text-red-200">
+                  第{engine().chapter}章 · 全蛇惡魔化（鋼鐵蛇除外）
+                </div>
+                <div className="mt-1 text-base font-black tracking-widest text-yellow-300">
+                  最終獎勵 x{DEMON_STAGE_REWARD_MULT}
+                </div>
+                <div className="mt-3 text-xs font-bold tracking-[0.3em] text-red-300">
+                  地獄戰場展開中……
+                </div>
+              </div>
+              <div className="demon-warning-stripes mt-3 h-5 w-[110%] -rotate-1 shadow-lg" aria-hidden />
+            </div>
+          )}
 
           {phase === "paused" && (
             <div className="absolute inset-0 flex items-center justify-center bg-black/55 px-6">
-              <div className="w-full max-w-xs rounded-3xl bg-[#14532d] p-5 text-center shadow-2xl">
-                <div className="text-2xl font-black">暫停中</div>
+              <div
+                className={`w-full max-w-xs rounded-3xl p-5 text-center shadow-2xl ${
+                  hud.demonStage ? "bg-[#3b0710]" : "bg-[#14532d]"
+                }`}
+              >
+                <div className="text-2xl font-black">
+                  {hud.demonStage ? "😈 惡魔關卡 · 暫停中" : "暫停中"}
+                </div>
                 <p className="mt-1 text-sm text-lime-200">
+                  {hud.demonStage ? "全蛇惡魔化（鋼鐵蛇除外）· 最終獎勵 x1.5 · " : ""}
                   攻擊 {hud.attack}（門加成 {hud.bonus >= 0 ? `+${hud.bonus}` : hud.bonus}）
                   {hud.element
                     ? ` · ${ELEMENT_INFO[hud.element].icon}${ELEMENT_INFO[hud.element].name}每5輪射出`
@@ -1539,17 +1888,31 @@ export function App() {
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 px-6">
               <div
                 className={`w-[120%] -rotate-2 py-3 text-center text-4xl font-black tracking-[0.3em] shadow-xl ${
-                  result.win
-                    ? "bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-500 text-amber-900"
-                    : "bg-gradient-to-r from-violet-700 via-violet-400 to-violet-700 text-white"
+                  result.demonStage
+                    ? result.win
+                      ? "bg-gradient-to-r from-red-800 via-orange-400 to-red-800 text-white"
+                      : "bg-gradient-to-r from-black via-red-700 to-black text-white"
+                    : result.win
+                      ? "bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-500 text-amber-900"
+                      : "bg-gradient-to-r from-violet-700 via-violet-400 to-violet-700 text-white"
                 }`}
               >
-                {result.win ? "勝利" : "失敗"}
+                {result.demonStage
+                  ? result.win
+                    ? "惡魔關卡勝利"
+                    : "惡魔關卡失敗"
+                  : result.win
+                    ? "勝利"
+                    : "失敗"}
               </div>
               <div className="mt-4 rounded-full bg-black/50 px-4 py-1 font-black">
-                第{result.chapter}章
+                第{result.chapter}章{result.demonStage ? " · 😈 惡魔關卡" : ""}
               </div>
-              <div className="mt-4 w-full max-w-xs rounded-3xl bg-[#173d2a]/95 p-4 text-center shadow-2xl">
+              <div
+                className={`mt-4 w-full max-w-xs rounded-3xl p-4 text-center shadow-2xl ${
+                  result.demonStage ? "bg-[#2b050b]/95" : "bg-[#173d2a]/95"
+                }`}
+              >
                 <div className="text-xs font-bold tracking-widest text-lime-300">獎勵</div>
                 <div className="mt-1 text-3xl font-black text-yellow-300">⭐ x{result.stars}</div>
                 <div className="mt-2 space-y-0.5 text-sm text-lime-100">
@@ -1558,9 +1921,18 @@ export function App() {
                       <div>首次通關 +{result.base}</div>
                       {result.firstClear > 0 && <div>首通獎勵 +{result.firstClear}</div>}
                       {result.milestone > 0 && <div>進度里程碑 +{result.milestone}</div>}
+                      {result.demonBonus > 0 && (
+                        <div className="font-black text-orange-300">
+                          😈 惡魔關卡最終獎勵 x{DEMON_STAGE_REWARD_MULT} +{result.demonBonus}
+                        </div>
+                      )}
                     </>
                   ) : result.win ? (
-                    <div>這章已經通關過了，星星只有第一次過關才發</div>
+                    <div>
+                      {result.demonStage ? "😈 惡魔關卡通關！" : ""}
+                      這章已經通關過了，星星只有第一次過關才發
+                      {result.demonStage ? "，x1.5 不重複發" : ""}
+                    </div>
                   ) : (
                     <div>
                       推進 {Math.round(result.progress * 100)}% · 星星只有第一次過關才發
@@ -1618,7 +1990,7 @@ export function App() {
             ⭐ {save.stars}
           </span>
           <span className="text-xs font-bold text-sky-100">
-            攻擊 {stats.attack} · 箭 {stats.arrowsPerMember} · 小隊 {stats.members}
+            攻擊 {stats.attack} · {projectileLabel(save.archerSkin)} {stats.arrowsPerMember} · 小隊 {stats.members}
             {stats.pierce > 0 ? ` · 貫穿 ${stats.pierce}` : ""}
             {stats.element ? ` · ${ELEMENT_INFO[stats.element].icon}${ELEMENT_INFO[stats.element].name}` : ""}
           </span>
@@ -1872,7 +2244,7 @@ export function App() {
           祖瑪試煉
         </h1>
         <div className="mt-1 text-center text-xs font-bold text-sky-100">
-          天賦等級 {save.talent} · 攻擊 {stats.attack} · 箭 {stats.arrowsPerMember} · 小隊 {stats.members}
+          天賦等級 {save.talent} · 攻擊 {stats.attack} · {projectileLabel(save.archerSkin)} {stats.arrowsPerMember} · 小隊 {stats.members}
           {stats.pierce > 0 ? ` · 貫穿之箭 ${stats.pierce}` : ""}
           {stats.element ? ` · ${ELEMENT_INFO[stats.element].icon}${ELEMENT_INFO[stats.element].name}` : ""}
         </div>
@@ -1923,15 +2295,27 @@ export function App() {
           >
             ◀
           </button>
-          <div className="relative w-56 overflow-hidden rounded-2xl border-4 border-lime-200/80 bg-[#5da83c] shadow-xl">
+          <div
+            className={`relative w-56 overflow-hidden rounded-2xl border-4 shadow-xl ${
+              demonKnownActive
+                ? "border-red-500 bg-[#3b0710]"
+                : demonCandidate
+                  ? "border-red-300/90 bg-[#5da83c]"
+                  : "border-lime-200/80 bg-[#5da83c]"
+            }`}
+          >
             <svg viewBox="0 0 420 760" className="block h-40 w-full" aria-hidden>
               <polyline
                 points={PATH_POINTS.map(([x, y]) => `${x},${y}`).join(" ")}
-                fill="none" stroke="#d9c08a" strokeWidth="52" strokeLinejoin="round" strokeLinecap="round"
+                fill="none"
+                stroke={demonKnownActive ? "#8a2f1b" : "#d9c08a"}
+                strokeWidth="52" strokeLinejoin="round" strokeLinecap="round"
               />
               {Array.from({ length: 26 }, (_, i) => {
                 const pos = pointAt(60 + i * 21);
-                const colors = ["#f43f4e", "#2fb9e8", "#ffd23e"];
+                const colors = demonKnownActive
+                  ? ["#4a1538", "#93356b", "#ff5a1f"]
+                  : ["#f43f4e", "#2fb9e8", "#ffd23e"];
                 return (
                   <circle key={i} cx={pos.x} cy={pos.y} r="17" fill={colors[Math.floor(i / 5) % 3]} />
                 );
@@ -1939,7 +2323,22 @@ export function App() {
               <circle cx="210" cy="688" r="20" fill="#f7d08a" />
               <path d="M186 668 Q210 644 234 668" fill="none" stroke="#8a5a2b" strokeWidth="7" strokeLinecap="round" />
             </svg>
-            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-lime-500/95 to-transparent pt-5 pb-1.5 text-center font-black">
+            {demonCandidate && (
+              <div className="absolute top-1.5 right-1.5 rounded-full bg-red-700 px-2 py-0.5 text-[10px] font-black text-white shadow">
+                {demonKnownActive
+                  ? "😈 惡魔關卡"
+                  : demonRollKnown
+                    ? "😈 本章未觸發"
+                    : "😈 50% 惡魔關卡"}
+              </div>
+            )}
+            <div
+              className={`absolute inset-x-0 bottom-0 bg-gradient-to-t pt-5 pb-1.5 text-center font-black ${
+                demonKnownActive
+                  ? "from-red-900/95 to-transparent"
+                  : "from-lime-500/95 to-transparent"
+              }`}
+            >
               {chapterState}
             </div>
           </div>
@@ -1959,12 +2358,23 @@ export function App() {
           </button>
         </div>
         <div className="mt-2 text-center text-xs font-bold text-sky-100">
-          一條蛇 {info.totalSections} 段相連{elementUnlocked && save.element ? " · 含鋼鐵蛇（普通箭格擋）" : ""}{pierceUnlocked ? " · 含😈惡魔蛇（火球閃躲）" : ""}
+          一條蛇 {info.totalSections} 段相連{elementUnlocked && save.element ? " · 含鋼鐵蛇（普通箭格擋）" : ""}{pierceUnlocked && !demonKnownActive ? " · 含😈惡魔蛇（火球閃躲）" : ""}
           {chapter >= save.highestUnlocked
             ? ` · 首次過關 ⭐${info.winStars + info.firstClearBonus}${
                 MILESTONES.includes(chapter) ? ` · 里程碑 +${MILESTONE_STARS}` : ""
               }`
             : " · 已通關，重打不發星星"}
+          {demonCandidate && (
+            <span className="font-black text-red-200">
+              {demonKnownActive
+                ? " · 😈 本章已觸發惡魔關卡：全蛇惡魔化（鋼鐵蛇除外）、地獄背景、最終獎勵 x1.5"
+                : demonRollKnown
+                  ? " · 😈 本章未觸發惡魔關卡（下一候選章重新判定）"
+                  : chapter >= save.highestUnlocked
+                    ? " · 😈 稀有惡魔關卡 50% 機率觸發：全蛇惡魔化（鋼鐵蛇除外）、地獄背景、最終獎勵 x1.5"
+                    : " · 😈 重打有 50% 機率觸發惡魔關卡（獎勵不重複發）"}
+            </span>
+          )}
         </div>
 
         <div className="mt-3 flex items-stretch justify-center gap-2">
@@ -2006,13 +2416,15 @@ export function App() {
         <div className="mt-3">{archerSkinPicker()}</div>
         <div className="mt-3">{elementPicker()}</div>
         <p className="mt-auto pt-4 pb-2 text-center text-xs leading-5 text-sky-100/90">
-          拖動左右移動莉亞，箭會自動連射。蛇的血量加厚了，蛇頭會一路突破到中段甚至更下面，別讓它衝過紅線。蛇身開局整條相連，打死中間的蛇段時前段會往回退、停在間隔處不會直接接回；打爆蛇段只會爆開、不會掉下來；+- 球本身沒血量，是搭載在蛇身上，
+          {isBulletSkin(save.archerSkin) ? `拖動左右移動${ARCHER_SKIN_INFO[save.archerSkin].name}，子彈會自動連射（槍口火光＋退殼）。` : save.archerSkin === "swordsman" ? "拖動左右移動劍客，揮刀會自動連砍出月牙劍氣。" : "拖動左右移動莉亞，箭會自動連射。"}蛇的血量加厚了，蛇頭會一路突破到中段甚至更下面，別讓它衝過紅線。蛇身開局整條相連，打死中間的蛇段時前段會往回退、停在間隔處不會直接接回；打爆蛇段只會爆開、不會掉下來；+- 球本身沒血量，是搭載在蛇身上，
           打掉搭載它的那段蛇，球才會掉下來：綠色 +球接住加攻擊，紅色 -球躲開。越後面的蛇段血量越厚，要靠接 +球把攻擊疊上去才打得動；
           每局血量與 +- 球的位置、數值都會重新隨機，同章總難度相近，章節越後越難。消滅全部蛇段通關。
           天賦等級 {ELEMENT_UNLOCK_TALENT} 解鎖元素箭 3 擇 1（爆炸／閃電／冰凍）：每 4 輪普通射擊後第 5 輪額外射出，普通箭照常連射，元素箭不吃穿透。
           解鎖後灰色鋼鐵蛇會出沒，普通箭會被它格擋、穿不過去，必須用元素箭打倒（它血量較少；被冰凍時普通箭可以傷它）。
           天賦等級 {PIERCE_UNLOCK_TALENT} 點出貫穿之箭後，😈 惡魔蛇會出沒（數量不多，最多關卡蛇段總數的 1/5）：血量比較厚，還會蓄力後朝你垂直射下火球，
           看到紅色虛線就離開那一欄閃躲；每中一發攻擊遞減，第一發 -1、第二發 -2、第三發 -3，不同惡魔蛇之間累加（每局重新計算）。
+          每隔三關後的下一關（第 4、7、10…章）有 50% 機率觸發稀有😈惡魔關卡：先跳 WARNING 警告字幕，接著背景變地獄、畫面上全部蛇變成惡魔蛇（鋼鐵蛇除外），
+          最終獎勵 x1.5；同一章失敗重打維持同一次判定，通關後下一候選章重新判定。
           星星（天賦點數）只有第一次過關才會發，重打已通關的章節和失敗都不發。
         </p>
       </div>
@@ -2066,7 +2478,7 @@ function drawScene(
   view.ox = (rect.width - WORLD_W * scale) / 2;
   view.oy = (rect.height - WORLD_H * scale) / 2;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#3f7d24";
+  ctx.fillStyle = e.demonStage ? "#160205" : "#3f7d24";
   ctx.fillRect(0, 0, rect.width, rect.height);
   ctx.translate(view.ox, view.oy);
   ctx.scale(scale, scale);
@@ -2075,15 +2487,60 @@ function drawScene(
   ctx.rect(0, 0, WORLD_W, WORLD_H);
   ctx.clip();
 
-  // grass
-  const grass = ctx.createLinearGradient(0, 0, 0, WORLD_H);
-  grass.addColorStop(0, "#67b83e");
-  grass.addColorStop(0.6, "#57a834");
-  grass.addColorStop(1, "#4c9a2a");
-  ctx.fillStyle = grass;
+  // Ground: green meadow normally; in a demon stage the whole field
+  // is hell — black-red cracked earth, lava seams, embers and ash
+  // where the flowers and mushrooms used to be.
+  const ground = ctx.createLinearGradient(0, 0, 0, WORLD_H);
+  if (e.demonStage) {
+    ground.addColorStop(0, "#3d0710");
+    ground.addColorStop(0.55, "#570b12");
+    ground.addColorStop(1, "#24030a");
+  } else {
+    ground.addColorStop(0, "#67b83e");
+    ground.addColorStop(0.6, "#57a834");
+    ground.addColorStop(1, "#4c9a2a");
+  }
+  ctx.fillStyle = ground;
   ctx.fillRect(0, 0, WORLD_W, WORLD_H);
   for (const d of DECOR) {
-    if (d.kind === 0) {
+    if (e.demonStage) {
+      if (d.kind === 0) {
+        // glowing ember
+        const glow = 0.55 + Math.sin(now / 380 + d.x) * 0.3;
+        ctx.fillStyle = `rgba(255,122,26,${glow.toFixed(3)})`;
+        ctx.beginPath(); ctx.arc(d.x, d.y, d.r * 1.15, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#ffd23e";
+        ctx.beginPath(); ctx.arc(d.x, d.y, d.r * 0.45, 0, Math.PI * 2); ctx.fill();
+      } else if (d.kind === 1) {
+        // scorched rock patch
+        ctx.fillStyle = "rgba(12,2,4,0.55)";
+        ctx.beginPath(); ctx.ellipse(d.x, d.y, d.r * 3.4, d.r * 1.8, 0.4, 0, Math.PI * 2); ctx.fill();
+      } else if (d.kind === 2) {
+        // lava pool
+        ctx.fillStyle = "#c22e0e";
+        ctx.beginPath(); ctx.ellipse(d.x, d.y, d.r * 2.6, d.r * 1.25, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#ff7a1a";
+        ctx.beginPath(); ctx.ellipse(d.x, d.y, d.r * 1.7, d.r * 0.8, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#ffd23e";
+        ctx.beginPath(); ctx.ellipse(d.x - d.r * 0.4, d.y - d.r * 0.15, d.r * 0.7, d.r * 0.32, 0, 0, Math.PI * 2); ctx.fill();
+      } else {
+        // glowing ground crack
+        ctx.strokeStyle = "rgba(255,90,31,0.75)";
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(d.x - 9, d.y + 4);
+        ctx.lineTo(d.x - 3, d.y - 1);
+        ctx.lineTo(d.x + 2, d.y + 3);
+        ctx.lineTo(d.x + 9, d.y - 3);
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(255,210,62,0.65)";
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(d.x - 3, d.y - 1);
+        ctx.lineTo(d.x + 2, d.y + 3);
+        ctx.stroke();
+      }
+    } else if (d.kind === 0) {
       ctx.fillStyle = "rgba(255,255,255,0.75)";
       ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = "#ffd23e";
@@ -2108,7 +2565,9 @@ function drawScene(
     }
   }
 
-  // dirt road
+  // Road: dirt normally, black basalt with a lava seam in hell. Kept
+  // lighter than the demon bodies so the dark-violet chain and its
+  // HP numbers stay readable on it.
   const tracePath = () => {
     ctx.beginPath();
     PATH_POINTS.forEach(([x, y], i) => {
@@ -2119,13 +2578,22 @@ function drawScene(
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   tracePath();
-  ctx.strokeStyle = "#b99c63";
+  ctx.strokeStyle = e.demonStage ? "#2a0705" : "#b99c63";
   ctx.lineWidth = 58;
   ctx.stroke();
   tracePath();
-  ctx.strokeStyle = "#dcc48f";
+  ctx.strokeStyle = e.demonStage ? "#8a2f1b" : "#dcc48f";
   ctx.lineWidth = 50;
   ctx.stroke();
+  if (e.demonStage) {
+    tracePath();
+    ctx.strokeStyle = "rgba(255,90,31,0.5)";
+    ctx.lineWidth = 3;
+    ctx.setLineDash([16, 22]);
+    ctx.lineDashOffset = -now / 60;
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
 
   // red fail line across the final drop
   const failPos = pointAt(FAIL_S);
@@ -2182,7 +2650,17 @@ function drawScene(
   // fading trail under each tail.
   for (const arrow of e.arrows) {
     if (arrow.element) {
-      drawElementalArrow(ctx, arrow.x, arrow.y, arrow.element, now);
+      if (arrow.kind === "bullet") drawElementalBullet(ctx, arrow.x, arrow.y, arrow.element, now);
+      else if (arrow.kind === "sword") drawElementalSwordQi(ctx, arrow.x, arrow.y, arrow.element, now);
+      else drawElementalArrow(ctx, arrow.x, arrow.y, arrow.element, now);
+      continue;
+    }
+    if (arrow.kind === "bullet") {
+      drawBullet(ctx, arrow.x, arrow.y, now);
+      continue;
+    }
+    if (arrow.kind === "sword") {
+      drawSwordQi(ctx, arrow.x, arrow.y, now);
       continue;
     }
     const grad = ctx.createLinearGradient(arrow.x, arrow.y + 52, arrow.x, arrow.y + 16);
@@ -2229,6 +2707,8 @@ function drawScene(
   for (const member of memberPositions(e.stats.members, e.heroX)) {
     drawArcher(ctx, member.x, ARCHER_Y, member.hero, now, e.time, volleyPhase, e.stats.arrowsPerMember, skin);
   }
+  // ejected brass casings from the gun skins
+  for (const c of e.casings) drawCasing(ctx, c);
   drawPlaque(ctx, e);
 
   // red flash when a fireball just hit the archer
@@ -2252,23 +2732,40 @@ function drawScene(
     ctx.globalAlpha = Math.max(0, 1 - f.life / f.maxLife);
     ctx.font = `900 ${f.size}px ${FONT}`;
     ctx.lineWidth = 4;
-    ctx.strokeStyle = "rgba(20,60,10,0.85)";
+    ctx.strokeStyle = e.demonStage ? "rgba(40,4,6,0.9)" : "rgba(20,60,10,0.85)";
     ctx.strokeText(f.text, f.x, f.y);
     ctx.fillStyle = f.color;
     ctx.fillText(f.text, f.x, f.y);
   }
   ctx.globalAlpha = 1;
 
-  // leafy border vines
-  ctx.fillStyle = "#2e6e1c";
-  for (let y = 6; y < WORLD_H; y += 26) {
-    ctx.beginPath(); ctx.ellipse(4, y, 9, 15, 0.4, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(WORLD_W - 4, y + 13, 9, 15, -0.4, 0, Math.PI * 2); ctx.fill();
-  }
-  ctx.fillStyle = "#3f8f28";
-  for (let y = 18; y < WORLD_H; y += 26) {
-    ctx.beginPath(); ctx.ellipse(7, y, 6, 10, -0.4, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(WORLD_W - 7, y + 13, 6, 10, 0.4, 0, Math.PI * 2); ctx.fill();
+  // Border: leafy vines normally, black rock spires with ember tips
+  // in hell.
+  if (e.demonStage) {
+    ctx.fillStyle = "#12030a";
+    for (let y = 6; y < WORLD_H; y += 26) {
+      ctx.beginPath(); ctx.ellipse(4, y, 9, 15, 0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(WORLD_W - 4, y + 13, 9, 15, -0.4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = "#ff5a1f";
+    for (let y = 18; y < WORLD_H; y += 26) {
+      const flicker = 0.7 + Math.sin(now / 240 + y) * 0.3;
+      ctx.globalAlpha = flicker;
+      ctx.beginPath(); ctx.ellipse(7, y, 4, 8, -0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(WORLD_W - 7, y + 13, 4, 8, 0.4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  } else {
+    ctx.fillStyle = "#2e6e1c";
+    for (let y = 6; y < WORLD_H; y += 26) {
+      ctx.beginPath(); ctx.ellipse(4, y, 9, 15, 0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(WORLD_W - 4, y + 13, 9, 15, -0.4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = "#3f8f28";
+    for (let y = 18; y < WORLD_H; y += 26) {
+      ctx.beginPath(); ctx.ellipse(7, y, 6, 10, -0.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(WORLD_W - 7, y + 13, 6, 10, 0.4, 0, Math.PI * 2); ctx.fill();
+    }
   }
   ctx.restore();
 }
@@ -2794,33 +3291,293 @@ function drawHead(
   ctx.restore();
 }
 
+
+/** A bullet in flight (gun skins): small copper slug with a bright
+ *  tracer, clearly not an arrow — no shaft, no fletching. */
+function drawBullet(ctx: CanvasRenderingContext2D, x: number, y: number, now: number) {
+  const flicker = 0.85 + Math.sin(now / 34 + x) * 0.15;
+  ctx.save();
+  ctx.translate(x, y);
+  // tracer
+  const trail = ctx.createLinearGradient(0, 40, 0, 6);
+  trail.addColorStop(0, "rgba(255,170,40,0)");
+  trail.addColorStop(1, `rgba(255,196,64,${0.55 * flicker})`);
+  ctx.strokeStyle = trail;
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(0, 40);
+  ctx.lineTo(0, 7);
+  ctx.stroke();
+  // glow
+  const halo = ctx.createRadialGradient(0, 0, 1, 0, 0, 13);
+  halo.addColorStop(0, "rgba(255,214,110,0.75)");
+  halo.addColorStop(1, "rgba(255,150,30,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, 13, 0, Math.PI * 2);
+  ctx.fill();
+  // slug: pointed copper tip over a darker base
+  const slug = ctx.createLinearGradient(-3.4, 0, 3.4, 0);
+  slug.addColorStop(0, "#8a4b16");
+  slug.addColorStop(0.38, "#f2b05e");
+  slug.addColorStop(0.62, "#ffe1a3");
+  slug.addColorStop(1, "#a85f1d");
+  ctx.fillStyle = slug;
+  ctx.beginPath();
+  ctx.moveTo(0, -11);
+  ctx.quadraticCurveTo(3.6, -5, 3.4, 1);
+  ctx.lineTo(3.4, 7);
+  ctx.lineTo(-3.4, 7);
+  ctx.lineTo(-3.4, 1);
+  ctx.quadraticCurveTo(-3.6, -5, 0, -11);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "rgba(90,45,5,0.65)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = "#5b4632";
+  ctx.fillRect(-3.4, 4.6, 6.8, 2.4);
+  ctx.restore();
+}
+
 /**
- * The RO female archer (back view), frame-animated from the RO sprite
- * sheet: the 9-frame bow attack is locked to the volley rhythm so the
- * release frames land on the instant a volley fires (phase 0), then she
- * recovers, raises the bow and draws to full aim before the next shot.
- * Idle (paused / finished) cycles the standby-bow frames. Feet stay
- * planted at y + 34 like the elf archer; the arrows in flight stay the
- * glowing cyan ones either way.
+ * Sword-qi in flight (swordsman skin): a glowing crescent moon blade
+ * flying point-up. Its total width is 12 units, the same as the
+ * glowing arrow's width, so the hit column reads identically.
  */
-function drawRoArcher(
-  ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean,
-  now: number, phase: number | null,
+function drawSwordQi(ctx: CanvasRenderingContext2D, x: number, y: number, now: number) {
+  const flicker = 0.85 + Math.sin(now / 40 + x) * 0.15;
+  ctx.save();
+  ctx.translate(x, y);
+  // fading trail under the crescent
+  const trail = ctx.createLinearGradient(0, 44, 0, 8);
+  trail.addColorStop(0, "rgba(165,243,252,0)");
+  trail.addColorStop(1, `rgba(165,243,252,${0.4 * flicker})`);
+  ctx.strokeStyle = trail;
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(0, 44);
+  ctx.lineTo(0, 10);
+  ctx.stroke();
+  // halo
+  const halo = ctx.createRadialGradient(0, -2, 1, 0, -2, 15);
+  halo.addColorStop(0, `rgba(207,250,254,${0.65 * flicker})`);
+  halo.addColorStop(1, "rgba(103,232,249,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, -2, 15, 0, Math.PI * 2);
+  ctx.fill();
+  // crescent: outer edge bulging up, inner edge scooped, tips down.
+  // Tips at x = -6 / +6: 12 units wide, same as the arrow.
+  const blade = ctx.createLinearGradient(0, -16, 0, 12);
+  blade.addColorStop(0, "#ffffff");
+  blade.addColorStop(0.45, "#cffafe");
+  blade.addColorStop(1, "#22d3ee");
+  ctx.fillStyle = blade;
+  ctx.beginPath();
+  ctx.moveTo(-6, 11);
+  ctx.quadraticCurveTo(-5.5, -8, 0, -16);
+  ctx.quadraticCurveTo(5.5, -8, 6, 11);
+  ctx.quadraticCurveTo(3, -1, 0, -3.5);
+  ctx.quadraticCurveTo(-3, -1, -6, 11);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "rgba(8,145,178,0.8)";
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Elemental shot for the swordsman: a fat glowing elemental crescent. */
+function drawElementalSwordQi(
+  ctx: CanvasRenderingContext2D, x: number, y: number,
+  kind: ElementKind, now: number,
 ) {
-  const h = hero ? 82 : 70;
-  const w = (h * RO_CELL_W) / RO_CELL_H;
+  const info = ELEMENT_INFO[kind];
+  const pulse = 1 + Math.sin(now / 60) * 0.12;
+  ctx.save();
+  ctx.translate(x, y);
+  const halo = ctx.createRadialGradient(0, 0, 2, 0, 0, 30 * pulse);
+  halo.addColorStop(0, info.color);
+  halo.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, 30 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.scale(1.7 * pulse, 1.7 * pulse);
+  const blade = ctx.createLinearGradient(0, -16, 0, 12);
+  blade.addColorStop(0, "#ffffff");
+  blade.addColorStop(0.45, info.color);
+  blade.addColorStop(1, info.color);
+  ctx.fillStyle = blade;
+  ctx.beginPath();
+  ctx.moveTo(-6, 11);
+  ctx.quadraticCurveTo(-5.5, -8, 0, -16);
+  ctx.quadraticCurveTo(5.5, -8, 6, 11);
+  ctx.quadraticCurveTo(3, -1, 0, -3.5);
+  ctx.quadraticCurveTo(-3, -1, -6, 11);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = info.color;
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.restore();
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.font = `900 14px ${FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(info.icon, 0, 24);
+  ctx.restore();
+}
+
+/** Elemental shot for a gun skin: a fat glowing elemental bullet. */
+function drawElementalBullet(
+  ctx: CanvasRenderingContext2D, x: number, y: number,
+  kind: ElementKind, now: number,
+) {
+  const info = ELEMENT_INFO[kind];
+  const pulse = 1 + Math.sin(now / 60) * 0.12;
+  ctx.save();
+  ctx.translate(x, y);
+  const halo = ctx.createRadialGradient(0, 0, 2, 0, 0, 30 * pulse);
+  halo.addColorStop(0, info.color);
+  halo.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, 30 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  const trail = ctx.createLinearGradient(0, 56, 0, 10);
+  trail.addColorStop(0, "rgba(0,0,0,0)");
+  trail.addColorStop(1, info.color);
+  ctx.strokeStyle = trail;
+  ctx.lineWidth = 7;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(0, 56);
+  ctx.lineTo(0, 12);
+  ctx.stroke();
+  // big elemental slug
+  const slug = ctx.createLinearGradient(-6, 0, 6, 0);
+  slug.addColorStop(0, info.color);
+  slug.addColorStop(0.45, "#ffffff");
+  slug.addColorStop(1, info.color);
+  ctx.fillStyle = slug;
+  ctx.beginPath();
+  ctx.moveTo(0, -19);
+  ctx.quadraticCurveTo(6.4, -8, 6, 2);
+  ctx.lineTo(6, 12);
+  ctx.lineTo(-6, 12);
+  ctx.lineTo(-6, 2);
+  ctx.quadraticCurveTo(-6.4, -8, 0, -19);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = info.color;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.font = `900 14px ${FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(info.icon, 0, 22);
+  ctx.restore();
+}
+
+/** Ejected brass casing tumbling away from a gun skin. */
+function drawCasing(ctx: CanvasRenderingContext2D, c: Casing) {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, 1 - c.life / c.maxLife);
+  ctx.translate(c.x, c.y);
+  ctx.rotate(c.rot);
+  const grad = ctx.createLinearGradient(-2.2, 0, 2.2, 0);
+  grad.addColorStop(0, "#9a6a1c");
+  grad.addColorStop(0.5, "#ffd873");
+  grad.addColorStop(1, "#b07f24");
+  ctx.fillStyle = grad;
+  roundRect(ctx, -2.2, -4, 4.4, 8, 1.2);
+  ctx.fill();
+  ctx.fillStyle = "#7c5514";
+  ctx.fillRect(-2.6, 3, 5.2, 1.8); // rim
+  ctx.restore();
+}
+
+/**
+ * An 18-frame sheet skin (gunner / soldier / swordsman), frame-
+ * animated from the player's sprite sheet: the cycle starts on the
+ * muzzle-flash / slash-arc frame the instant a volley fires (phase
+ * 0), runs through smoke / follow-through and lowering frames, then
+ * raises the weapon again ready for the next shot, so the animation
+ * stays locked to the volley rhythm (the soldier's rifle reads as
+ * automatic fire with the bullet stream, casings and gunshot
+ * sound). Idle cycles the weapon-down frames. Feet stay planted at
+ * y + 34 like the other skins.
+ */
+function drawFrameShooter(
+  ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean,
+  now: number, phase: number | null, sheet: FrameSheet,
+) {
+  const h = hero ? sheet.heroH : sheet.heroH - 14;
+  const w = (h * sheet.cellW) / sheet.cellH;
+  const feetY = y + 34;
+  let cell: number;
+  if (phase !== null) {
+    // 18 frames per volley starting at the flash / slash frame:
+    // fire -> smoke / follow-through -> lower -> raise -> next shot.
+    cell = (sheet.startFrame + Math.floor(phase * 18)) % 18;
+  } else {
+    const step = Math.floor(now / 420 + x) % 4;
+    cell = [16, 17, 0, 17][step] ?? 0;
+  }
+  const bob = phase === null ? Math.sin(now / 420 + x) * 1.1 : 0;
+  ctx.save();
+  ctx.translate(x, feetY + bob);
+  ctx.fillStyle = "rgba(0,0,0,0.22)";
+  ctx.beginPath();
+  ctx.ellipse(0, 2 - bob, w * 0.2, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(
+    sheet.img,
+    cell * sheet.cellW, 0, sheet.cellW, sheet.cellH,
+    -w * sheet.originX, -h * sheet.originY, w, h,
+  );
+  ctx.restore();
+}
+
+/**
+ * The archer look (back view),
+ * frame-animated from its sprite sheet: the bow attack is locked
+ * to the volley rhythm so the release frame lands on the instant a
+ * volley fires (phase 0), then she recovers, raises the bow and draws
+ * to full aim before the next shot. Idle (paused / finished) cycles
+ * the standby-bow frames. Feet stay planted at y + 34 like the elf
+ * archer; the arrows in flight stay the glowing cyan ones either way.
+ */
+function drawBowSprite(
+  ctx: CanvasRenderingContext2D, x: number, y: number, hero: boolean,
+  now: number, phase: number | null, sheet: BowSheet,
+) {
+  const heroH = sheet.displayH ?? 82;
+  const h = hero ? heroH : heroH - 12;
+  const w = (h * sheet.cellW) / sheet.cellH;
   const feetY = y + 34;
   let cell: number;
   let draw = 0; // 0 = just released, 1 = full draw, for the charge glow
   if (phase !== null) {
-    // Release frames are 6-8, raise/draw 0-2, full aim 3-5: start the
-    // cycle at frame 6 so phase 0 (volley fired) matches the sprite.
-    cell = (6 + Math.floor(phase * 9)) % 9;
+    // Start the cycle at the release frame so phase 0 (volley fired)
+    // matches the sprite, then raise/draw back to full aim.
+    cell = (sheet.releaseFrame + Math.floor(phase * sheet.attackFrames))
+      % sheet.attackFrames;
     const t = Math.min(1, Math.max(0, (phase - 0.3) / 0.55));
     draw = t * t * (3 - 2 * t);
   } else {
     const step = Math.floor(now / 420 + x) % 4;
-    cell = 9 + (step === 3 ? 1 : step);
+    cell = sheet.attackFrames + (step === 3 ? 1 : step);
   }
   const bob = phase === null ? Math.sin(now / 420 + x) * 1.1 : 0;
 
@@ -2833,8 +3590,8 @@ function drawRoArcher(
 
   // charge glow at the bow (right hand) while she draws
   if (draw > 0.03) {
-    const gx = w * 0.34;
-    const gy = -h * 0.52;
+    const gx = w * (sheet.glowX ?? 0.34);
+    const gy = -h * (sheet.glowY ?? 0.52);
     const glow = ctx.createRadialGradient(gx, gy, 2, gx, gy, w * 0.55);
     glow.addColorStop(0, `rgba(165,243,252,${0.45 * draw})`);
     glow.addColorStop(1, "rgba(165,243,252,0)");
@@ -2847,11 +3604,11 @@ function drawRoArcher(
     ctx.restore();
   }
 
-  ctx.imageSmoothingEnabled = false;
+  ctx.imageSmoothingEnabled = sheet.smooth ?? false;
   ctx.drawImage(
-    roArcherImg,
-    cell * RO_CELL_W, 0, RO_CELL_W, RO_CELL_H,
-    -w * RO_ORIGIN_X, -h * RO_ORIGIN_Y, w, h,
+    sheet.img,
+    cell * sheet.cellW, 0, sheet.cellW, sheet.cellH,
+    -w * sheet.originX, -h * sheet.originY, w, h,
   );
   ctx.restore();
 }
@@ -2872,8 +3629,14 @@ function drawArcher(
   now: number, time: number, phase: number | null, arrowsPerMember: number,
   skin: ArcherSkin,
 ) {
-  if (skin === "ro" && spriteReady(roArcherImg)) {
-    drawRoArcher(ctx, x, y, hero, now, phase);
+  const bowSheet = BOW_SHEETS[skin];
+  if (bowSheet && spriteReady(bowSheet.img)) {
+    drawBowSprite(ctx, x, y, hero, now, phase, bowSheet);
+    return;
+  }
+  const frameSheet = FRAME_SHEETS[skin];
+  if (frameSheet && spriteReady(frameSheet.img)) {
+    drawFrameShooter(ctx, x, y, hero, now, phase, frameSheet);
     return;
   }
   if (!spriteReady(archerBodyImg) || !spriteReady(archerBowImg)) {

@@ -1,13 +1,24 @@
-// Synthesized game audio: no audio files, everything is WebAudio.
+// Game audio, mostly synthesized WebAudio.
 // - BGM: a looping 4-bar adventure groove (Am–F–C–G) scheduled with a
 //   lookahead timer. Menu mode is a gentle marimba + pad; battle mode
 //   adds kick/shaker/clap, a denser melody and a faster tempo.
-// - SFX: bowstring twang per volley, hit ticks, section bursts, gate
-//   drop/catch, win/lose jingles and UI clicks.
+// - SFX: one distinct attack sound per skin per volley (elf magic
+//   arrow and archer bowstring synthesized; the soldier's rifle
+//   burst, the gunner's gunshot and the swordsman's slash are the
+//   player's own supplied recordings — the rifle and gunshot
+//   trimmed to one 0.267s volley, the slash played whole and
+//   untrimmed), hit ticks, section
+//   bursts, gate drop/catch, win/lose jingles and UI clicks.
 // Browsers only allow audio after a user gesture, so unlock() is wired
 // to the first pointer/key press and to every toggle/start button.
 
+import { gunnerShotUrl, soldierRifleUrl, swordsmanSlashUrl } from "./sounds";
+
 export type MusicMode = "menu" | "battle";
+
+/** The five shooter skins, each with its own attack sound. Mirrors
+ *  ArcherSkin in game.ts (kept local so audio stays dependency-free). */
+export type AttackSkin = "elf" | "archer" | "soldier" | "swordsman" | "gunner";
 
 const midi = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
 
@@ -34,6 +45,12 @@ const MELODY_BATTLE: ReadonlyArray<ReadonlyArray<number>> = [
   [79, -1, 74, -1, 71, -1, 74, -1, 79, -1, 83, -1, 79, -1, 76, -1],
 ];
 
+function fetchBytes(url: string): Promise<ArrayBuffer | null> {
+  return fetch(url)
+    .then((r) => (r.ok ? r.arrayBuffer() : null))
+    .catch(() => null);
+}
+
 class GameAudio {
   private ctx: AudioContext | null = null;
   private musicGain: GainNode | null = null;
@@ -48,6 +65,17 @@ class GameAudio {
   private lastShootAt = 0;
   private lastHitAt = 0;
   private lastClangAt = 0;
+  // The recorded attack sounds (soldier rifle burst, gunner gunshot,
+  // swordsman slash), fetched up front (fetching needs no gesture)
+  // and decoded on unlock; buffer null until ready.
+  private recorded: Record<
+    "soldier" | "gunner" | "swordsman",
+    { bytes: Promise<ArrayBuffer | null>; buffer: AudioBuffer | null; decoding: boolean }
+  > = {
+    soldier: { bytes: fetchBytes(soldierRifleUrl), buffer: null, decoding: false },
+    gunner: { bytes: fetchBytes(gunnerShotUrl), buffer: null, decoding: false },
+    swordsman: { bytes: fetchBytes(swordsmanSlashUrl), buffer: null, decoding: false },
+  };
 
   /** Create/resume the context. Call from any user gesture. */
   unlock() {
@@ -78,6 +106,9 @@ class GameAudio {
         for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
       }
       if (this.ctx.state === "suspended") void this.ctx.resume();
+      this.decodeRecorded("soldier");
+      this.decodeRecorded("gunner");
+      this.decodeRecorded("swordsman");
       this.startScheduler();
     } catch {
       /* audio is decorative; never break the game */
@@ -261,27 +292,205 @@ class GameAudio {
     return this.sfxOn && !!this.ctx && this.ctx.state === "running";
   }
 
-  /** One bowstring twang + arrow whoosh per volley (not per arrow). */
-  shoot(arrowCount: number) {
+  /** One attack sound per volley (not per projectile), voiced per
+   *  skin so each of the five looks sounds like its own weapon.
+   *  Volleys land every ~0.267s, so every recipe is short and peaks
+   *  in the same loudness band; a shared throttle keeps squad size
+   *  from stacking reports. */
+  attack(skin: AttackSkin, shotCount: number) {
     if (!this.ready() || !this.ctx) return;
     const now = this.ctx.currentTime;
     if (now - this.lastShootAt < 0.07) return;
     this.lastShootAt = now;
     const detune = 0.94 + Math.random() * 0.12;
-    const vol = Math.min(0.2, 0.11 + arrowCount * 0.012);
-    // String release: quick pitch drop.
+    const vol = Math.min(0.22, 0.13 + shotCount * 0.012);
+    switch (skin) {
+      case "elf": this.elfAttack(detune, vol); break;
+      case "archer": this.archerAttack(detune, vol); break;
+      case "soldier": this.soldierAttack(detune, vol); break;
+      case "swordsman": this.swordsmanAttack(detune, vol); break;
+      case "gunner": this.gunnerAttack(detune, vol); break;
+    }
+  }
+
+  /** 精靈射手: a glowing cyan arrow tearing the air — a soft high
+   *  pluck, an airy whoosh and a faint magic sparkle trail. */
+  private elfAttack(detune: number, vol: number) {
+    this.tone({
+      freq: 880 * detune, slideTo: 440 * detune, dur: 0.1,
+      type: "triangle", vol: vol * 0.7, dest: "sfx",
+    });
+    this.noise({
+      dur: 0.18, vol: vol * 0.75, dest: "sfx",
+      filterType: "bandpass", freq: 3400 * detune, freqEnd: 900, q: 2,
+    });
+    // Sparkle shimmer trailing the arrow.
+    this.tone({
+      freq: 2637 * detune, slideTo: 3520 * detune, dur: 0.16,
+      type: "sine", vol: 0.028, dest: "sfx", delay: 0.02,
+    });
+    this.tone({
+      freq: 3136 * detune, slideTo: 3951 * detune, dur: 0.13,
+      type: "sine", vol: 0.018, dest: "sfx", delay: 0.07,
+    });
+  }
+
+  /** 弓箭手: a wooden bowstring release — dry string twang, a small
+   *  limb knock and the arrow's whoosh. Lower and plainer than the
+   *  elf's magic arrow. */
+  private archerAttack(detune: number, vol: number) {
     this.tone({
       freq: 540 * detune, slideTo: 170 * detune, dur: 0.09,
       type: "triangle", vol, dest: "sfx",
     });
     this.tone({
       freq: 1080 * detune, slideTo: 340 * detune, dur: 0.05,
-      type: "square", vol: vol * 0.22, dest: "sfx",
+      type: "square", vol: vol * 0.2, dest: "sfx",
     });
-    // Arrow whoosh.
+    // Bow-limb knock.
+    this.tone({
+      freq: 220 * detune, slideTo: 140 * detune, dur: 0.055,
+      type: "sine", vol: vol * 0.4, dest: "sfx",
+    });
     this.noise({
       dur: 0.14, vol: vol * 0.55, dest: "sfx",
       filterType: "bandpass", freq: 2400 * detune, freqEnd: 700, q: 1.6,
+    });
+  }
+
+  /** 特種兵: the player's supplied assault-rifle recording, trimmed
+   *  to the opening burst — the first 3 shots of the auto fire
+   *  (0.270–0.537s of the original, one shot every ~89ms) in a
+   *  0.267s clip, exactly one volley, so back-to-back volleys chain
+   *  into continuous auto fire at the volley rate instead of
+   *  replaying the whole 1.2s burst (the later single shots and
+   *  silence are cut). Stored as WAV so there is no MP3 encoder
+   *  delay between the muzzle flash and the first shot, peak
+   *  normalised to ~0 dB with a short tail fade; the gain lands it
+   *  in the other skins' loudness band. No detune: stretching the
+   *  clip would break the shot spacing. Until it has decoded a
+   *  synthesized rifle shot stands in. */
+  private soldierAttack(detune: number, vol: number) {
+    if (this.playRecorded("soldier", vol)) return;
+    this.noise({
+      dur: 0.06, vol: vol * 1.05, dest: "sfx",
+      filterType: "highpass", freq: 1900 * detune,
+    });
+    this.noise({
+      dur: 0.11, vol: vol * 0.85, dest: "sfx",
+      filterType: "lowpass", freq: 3400 * detune, freqEnd: 420,
+    });
+    this.tone({
+      freq: 175 * detune, slideTo: 72 * detune, dur: 0.1,
+      type: "sine", vol: vol * 0.85, dest: "sfx",
+    });
+    // Bolt cycling back and forth.
+    this.noise({
+      dur: 0.03, vol: 0.045, dest: "sfx", delay: 0.07,
+      filterType: "bandpass", freq: 2900 * detune, q: 3,
+    });
+    this.noise({
+      dur: 0.025, vol: 0.035, dest: "sfx", delay: 0.115,
+      filterType: "bandpass", freq: 2100 * detune, q: 3,
+    });
+    // Ejected casing tick.
+    this.tone({
+      freq: 3600 * detune, dur: 0.04, type: "triangle",
+      vol: 0.03, dest: "sfx", delay: 0.14,
+    });
+  }
+
+  /** Decode a recorded attack sound once the context exists. */
+  private decodeRecorded(skin: "soldier" | "gunner" | "swordsman") {
+    const rec = this.recorded[skin];
+    if (!this.ctx || rec.buffer || rec.decoding) return;
+    rec.decoding = true;
+    const ctx = this.ctx;
+    void rec.bytes
+      .then((bytes) => (bytes ? ctx.decodeAudioData(bytes) : null))
+      .then((buffer) => {
+        rec.buffer = buffer;
+      })
+      .catch(() => {
+        /* keep the synthesized fallback below */
+      })
+      .finally(() => {
+        rec.decoding = false;
+      });
+  }
+
+  /** Play a recorded attack sound at the given gain; false while it
+   *  has not decoded yet, so the caller can use its synthesized
+   *  fallback and the preview click is never silent. */
+  private playRecorded(
+    skin: "soldier" | "gunner" | "swordsman",
+    gainValue: number,
+  ): boolean {
+    const rec = this.recorded[skin];
+    if (!this.ctx || !this.sfxGain || !rec.buffer) {
+      this.decodeRecorded(skin);
+      return false;
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = rec.buffer;
+    const gain = this.ctx.createGain();
+    gain.gain.value = gainValue;
+    src.connect(gain).connect(this.sfxGain);
+    src.start();
+    return true;
+  }
+
+  /** 劍客: the player's supplied sword recording, played whole from
+   *  the start, untrimmed, every volley. Its peak sits at about
+   *  -8 dB, so the gain scales the shared volley volume up to land
+   *  in the same loudness band as the other skins. Until the file
+   *  has decoded (first moments after load) a synthesized slash
+   *  stands in so the preview click is never silent. */
+  private swordsmanAttack(detune: number, vol: number) {
+    if (this.playRecorded("swordsman", vol * 2.2)) return;
+    this.noise({
+      dur: 0.18, vol, dest: "sfx",
+      filterType: "bandpass", freq: 700 * detune, freqEnd: 3400 * detune, q: 2.4,
+    });
+    this.tone({
+      freq: 2400 * detune, slideTo: 3800 * detune, dur: 0.1,
+      type: "triangle", vol: vol * 0.32, dest: "sfx",
+    });
+  }
+
+  /** 槍手: the player's supplied gunshot recording, trimmed to the
+   *  shot itself (0.036–0.303s of the original: the blast and the
+   *  start of its decay, the long tail and trailing silence cut)
+   *  in a 0.267s clip, exactly one volley, with the last 70ms
+   *  faded so the cut tail does not click before the next volley.
+   *  Stored as WAV so there is no MP3 encoder delay between the
+   *  muzzle flash and the shot. The recording is dense and loud
+   *  (RMS far above the other skins), so its gain is scaled down
+   *  to land in the same loudness band. No detune, so every volley
+   *  stays locked to the fire rate. Until it has decoded a
+   *  synthesized revolver shot stands in. */
+  private gunnerAttack(detune: number, vol: number) {
+    if (this.playRecorded("gunner", vol * 0.55)) return;
+    this.noise({
+      dur: 0.08, vol, dest: "sfx",
+      filterType: "highpass", freq: 950 * detune,
+    });
+    this.noise({
+      dur: 0.22, vol: vol * 1.05, dest: "sfx",
+      filterType: "lowpass", freq: 1900 * detune, freqEnd: 190,
+    });
+    this.tone({
+      freq: 122 * detune, slideTo: 48 * detune, dur: 0.2,
+      type: "sine", vol: vol * 0.95, dest: "sfx",
+    });
+    // Hammer cock + cylinder turning for the next shot.
+    this.tone({
+      freq: 1750 * detune, dur: 0.03, type: "triangle",
+      vol: 0.026, dest: "sfx", delay: 0.13,
+    });
+    this.tone({
+      freq: 2350 * detune, dur: 0.03, type: "triangle",
+      vol: 0.02, dest: "sfx", delay: 0.17,
     });
   }
 
@@ -458,6 +667,29 @@ class GameAudio {
       this.tone({ freq: 196, slideTo: 130, dur: 0.26, type: "sawtooth", vol: 0.06, dest: "sfx" });
       this.noise({ dur: 0.18, vol: 0.05, dest: "sfx", filterType: "lowpass", freq: 700, freqEnd: 200 });
     }
+  }
+
+  /** Rare demon stage warning: a harsh two-tone klaxon, three pulses,
+   *  under the flashing WARNING subtitle before the battle starts. */
+  demonWarning() {
+    if (!this.ready()) return;
+    for (let i = 0; i < 3; i += 1) {
+      const delay = i * 0.72;
+      this.tone({
+        freq: 466, dur: 0.34, type: "sawtooth", vol: 0.075, dest: "sfx", delay,
+      });
+      this.tone({
+        freq: 311, dur: 0.34, type: "sawtooth", vol: 0.075, dest: "sfx",
+        delay: delay + 0.36,
+      });
+      this.tone({
+        freq: 93, slideTo: 62, dur: 0.7, type: "sine", vol: 0.16, dest: "sfx", delay,
+      });
+    }
+    this.noise({
+      dur: 2.1, vol: 0.018, dest: "sfx", filterType: "bandpass",
+      freq: 900, freqEnd: 2400, q: 1.4,
+    });
   }
 
   battleStart() {

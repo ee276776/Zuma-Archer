@@ -3,9 +3,46 @@
 
 export const SAVE_KEY = "wang-ye-you-xi-save-v1";
 
-/** Archer appearance chosen in the menu: the elf archer from the
- *  reference art, or the RO female archer sprite. */
-export type ArcherSkin = "elf" | "ro";
+/** Shooter appearance chosen in the menu: elf and archer shoot
+ *  arrows, soldier and gunner fire bullets, swordsman slashes
+ *  crescent sword-qi of the same width. */
+export type ArcherSkin = "elf" | "archer" | "soldier" | "swordsman" | "gunner";
+
+export const ARCHER_SKIN_INFO: Record<
+  ArcherSkin,
+  { name: string; tag: string; desc: string; projectile: "arrow" | "bullet" | "sword" }
+> = {
+  elf: {
+    name: "精靈射手",
+    tag: "造型 1",
+    desc: "金髮精靈弓箭手，青色發光箭",
+    projectile: "arrow",
+  },
+  archer: {
+    name: "弓箭手",
+    tag: "造型 2",
+    desc: "棕髮紅頭巾女弓箭手（長外套、箭袋），背面拉弓逐幀動畫，射青色發光箭",
+    projectile: "arrow",
+  },
+  soldier: {
+    name: "特種兵",
+    tag: "造型 3",
+    desc: "迷彩特種兵（頭盔、戰術背心、步槍），舉槍連射子彈（槍口火光＋煙霧＋退殼）",
+    projectile: "bullet",
+  },
+  swordsman: {
+    name: "劍客",
+    tag: "造型 4",
+    desc: "黑髮斗笠劍客（紅圍巾、背斗笠），揮刀砍出月牙劍氣（寬度與箭相同）",
+    projectile: "sword",
+  },
+  gunner: {
+    name: "槍手",
+    tag: "造型 5",
+    desc: "紅髮槍手（長外套、紅圍巾），舉槍射子彈（槍口火光＋煙霧＋退殼）",
+    projectile: "bullet",
+  },
+};
 
 /** Elemental arrow chosen 1-of-3 once the talent level unlocks it. */
 export type ElementKind = "explosion" | "lightning" | "freeze";
@@ -57,6 +94,20 @@ export const FIREBALL_SPEED = 300;
 export const FIREBALL_INTERVAL_MIN = 4.0;
 export const FIREBALL_INTERVAL_MAX = 5.6;
 
+/** Rare demon stage: the chapter after every three chapters (4, 7, 10…)
+ *  rolls once at this chance. Every non-steel section becomes a demon,
+ *  the battlefield turns into hell, and a first clear pays the final
+ *  star reward multiplied by DEMON_STAGE_REWARD_MULT. The roll for the
+ *  current frontier chapter is kept in the save, so failing and
+ *  retrying the same chapter keeps the same result instead of letting
+ *  the player re-roll until it triggers; the next candidate chapter
+ *  rolls again. */
+export const DEMON_STAGE_CHANCE = 0.5;
+export const DEMON_STAGE_REWARD_MULT = 1.5;
+export function isDemonStageChapter(chapter: number): boolean {
+  return chapter > 1 && (chapter - 1) % 3 === 0;
+}
+
 export const ELEMENT_INFO: Record<
   ElementKind,
   { name: string; icon: string; color: string; desc: string }
@@ -99,6 +150,11 @@ export interface SaveData {
   /** Elemental arrow chosen 1-of-3 after the unlock level; null = not
    *  chosen yet (or not unlocked). Only one is ever active. */
   element: ElementKind | null;
+  /** Candidate chapter (4, 7, 10…) whose rare demon-stage roll has
+   *  already been made for the current frontier; 0 = none yet. */
+  demonStageRollChapter: number;
+  /** Whether that saved roll triggered the demon stage. */
+  demonStageActive: boolean;
   stats: { wins: number; fails: number; kills: number; plays: number };
   updatedAt: number;
 }
@@ -114,6 +170,8 @@ export const defaultSave: SaveData = {
   music: true,
   archerSkin: "elf",
   element: null,
+  demonStageRollChapter: 0,
+  demonStageActive: false,
   stats: { wins: 0, fails: 0, kills: 0, plays: 0 },
   updatedAt: 0,
 };
@@ -146,11 +204,25 @@ export function sanitizeSave(raw: unknown): SaveData {
     ),
     sound: r.sound !== false,
     music: r.music !== false,
-    archerSkin: r.archerSkin === "ro" ? "ro" : "elf",
+    archerSkin:
+      r.archerSkin === "archer" ||
+      r.archerSkin === "soldier" ||
+      r.archerSkin === "swordsman" ||
+      r.archerSkin === "gunner"
+        ? r.archerSkin
+        : r.archerSkin === "ro"
+          ? "archer"
+          : r.archerSkin === "hunter" || r.archerSkin === "forest"
+            ? "soldier"
+            : r.archerSkin === "sniper" || r.archerSkin === "desert"
+              ? "swordsman"
+              : "elf",
     element:
       r.element === "explosion" || r.element === "lightning" || r.element === "freeze"
         ? r.element
         : null,
+    demonStageRollChapter: clampInt(r.demonStageRollChapter, 0, 999, 0),
+    demonStageActive: r.demonStageActive === true,
     stats: {
       wins: clampInt(statsRaw.wins, 0, 999999, 0),
       fails: clampInt(statsRaw.fails, 0, 999999, 0),
@@ -484,8 +556,9 @@ export interface ChapterLayout {
   /** Indices of demon sections: thicker HP, and each one periodically
    *  charges and drops a fireball straight down its column. Getting hit
    *  costs attack, escalating -1, -2, -3... across all demons in the
-   *  run. Empty before the piercing arrow is unlocked; never more than
-   *  DEMON_MAX_FRACTION of the chapter's sections, never steel. */
+   *  run. Normally empty before the piercing arrow is unlocked and
+   *  never more than DEMON_MAX_FRACTION of the chapter's sections; in
+   *  a rare demon stage every non-steel section is listed. */
   demonIndices: number[];
   totalHp: number;
   greenTotal: number;
@@ -519,6 +592,7 @@ export function buildChapterLayout(
   rng: () => number,
   steelEnabled = false,
   demonEnabled = false,
+  demonStage = false,
 ): ChapterLayout {
   const info = chapterInfo(chapter);
   const total = info.totalSections;
@@ -565,8 +639,18 @@ export function buildChapterLayout(
   // but the total HP does not grow, which offsets the attack the
   // player may lose to fireball hits (stars cannot be farmed, so an
   // HP spike here could soft-lock progression).
+  // In a rare demon stage the whole chain turns: every section except
+  // the steel ones is a demon, head and tail included, even before
+  // the piercing arrow would normally introduce them. The same
+  // multiply-and-rescale keeps the chapter's total HP at its normal
+  // target, so the extra difficulty is the fireballs, not a thicker
+  // wall of HP on top of them.
   const demonIndices: number[] = [];
-  if (demonEnabled) {
+  if (demonStage) {
+    for (let i = 0; i < total; i += 1) {
+      if (!steelIndices.includes(i)) demonIndices.push(i);
+    }
+  } else if (demonEnabled) {
     const demonCount = Math.min(
       Math.floor(total * DEMON_MAX_FRACTION),
       Math.max(1, Math.floor(total / 7)),
@@ -581,15 +665,15 @@ export function buildChapterLayout(
       demonIndices.push(idx);
     }
     demonIndices.sort((a, b) => a - b);
-    if (demonIndices.length > 0) {
-      for (const idx of demonIndices) {
-        hp[idx] = Math.max(3, Math.round((hp[idx] ?? 3) * DEMON_HP_MULT));
-      }
-      const sum = hp.reduce((acc, value) => acc + value, 0);
-      const scale = (hpTarget * 0.97) / Math.max(1, sum);
-      for (let i = 0; i < hp.length; i += 1) {
-        hp[i] = Math.max(3, Math.round((hp[i] ?? 3) * scale));
-      }
+  }
+  if (demonIndices.length > 0) {
+    for (const idx of demonIndices) {
+      hp[idx] = Math.max(3, Math.round((hp[idx] ?? 3) * DEMON_HP_MULT));
+    }
+    const sum = hp.reduce((acc, value) => acc + value, 0);
+    const scale = (hpTarget * 0.97) / Math.max(1, sum);
+    for (let i = 0; i < hp.length; i += 1) {
+      hp[i] = Math.max(3, Math.round((hp[i] ?? 3) * scale));
     }
   }
 

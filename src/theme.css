@@ -46,6 +46,45 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
+/* Rare demon stage warning: black/red hazard stripes and a flashing
+   WARNING banner, held for a few seconds before the battle starts. */
+@keyframes demon-warning-stripes {
+  from { background-position: 0 0; }
+  to { background-position: 56px 0; }
+}
+@keyframes demon-warning-flash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+@keyframes demon-warning-slam {
+  0% { transform: scale(1.6); opacity: 0; }
+  18% { transform: scale(1); opacity: 1; }
+  24% { transform: scale(1.04); }
+  32% { transform: scale(1); }
+  100% { transform: scale(1); opacity: 1; }
+}
+.demon-warning-stripes {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #e10600 0 20px,
+    #0a0a0a 20px 40px
+  );
+  animation: demon-warning-stripes 0.7s linear infinite;
+}
+.demon-warning-flash {
+  animation: demon-warning-flash 0.55s steps(1, end) infinite;
+}
+.demon-warning-slam {
+  animation: demon-warning-slam 0.7s ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .demon-warning-stripes,
+  .demon-warning-flash,
+  .demon-warning-slam {
+    animation: none;
+  }
+}
+
 /* Phone tap targets: at least 36px tall. */
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
